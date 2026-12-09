@@ -7,6 +7,7 @@ import { createServer as createPipeServer } from 'node:net'
 import { StringDecoder } from 'node:string_decoder'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
+import { setTimeout as delay } from 'node:timers/promises'
 import { hash, pilot, review } from './curator.mjs'
 import { CuratorRuntime, CuratorStore, requestIdentity } from './runtime.mjs'
 import { servePanel } from './panel.mjs'
@@ -49,7 +50,18 @@ async function openRequestBodyPipe(body) {
   return { address, server }
 }
 
-async function sendUpstream(route, { method, headers, body, signal }) {
+async function sendUpstream(route, options) {
+  try {
+    return await sendUpstreamOnce(route, options)
+  } catch (error) {
+    // Connection and TLS handshake failures occur before curl sends the request.
+    if (!/^upstream_transport_(7|35)$/.test(error.message) || options.signal?.aborted) throw error
+    await delay(250, undefined, { signal: options.signal })
+    return sendUpstreamOnce(route, options)
+  }
+}
+
+async function sendUpstreamOnce(route, { method, headers, body, signal }) {
   const bodyPipe = body === undefined ? null : await openRequestBodyPipe(body)
   let process
   try {
@@ -164,13 +176,7 @@ async function reviewStep(model, headers, signal, instructions, input, stage, to
       ...(tools.length ? { tools } : {}),
     }),
   }
-  let response
-  try {
-    response = await sendUpstream('responses', options)
-  } catch (error) {
-    if (!/^upstream_transport_(7|35)$/.test(error.message) || signal.aborted) throw error
-    response = await sendUpstream('responses', options)
-  }
+  const response = await sendUpstream('responses', options)
   if (response.status !== 200) {
     await response.body.toArray()
     throw new Error(`review_${stage}_upstream_${response.status}`)
@@ -421,7 +427,7 @@ const server = createServer(async (request, response) => {
   if (request.method === 'GET' && url.pathname === '/health') {
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
       ready: true, pilotOnly, curator: true, namedSessions: true, bufferedModelCatalog: true, markerFreeOffload: true,
-      largeRequestBodyPipe: true, measuredOccupancy: true, maxModelRequestBytes,
+      largeRequestBodyPipe: true, measuredOccupancy: true, maxModelRequestBytes, transientConnectRetry: true,
     }))
     return
   }
@@ -445,9 +451,12 @@ const server = createServer(async (request, response) => {
     const cause = error.cause?.code ?? error.code
     const transportIssue = /^upstream_transport_\d+$/.test(error.message) ? error.message
       : typeof cause === 'string' && /^[A-Z_0-9]+$/.test(cause) ? cause : error.name
+    const message = transportIssue === 'upstream_transport_35'
+      ? 'Local T gateway could not complete the TLS handshake with the upstream service.'
+      : 'Local T gateway request failed.'
     await audit({ route, status, transportIssue })
     if (!response.headersSent) response.writeHead(status, { 'content-type': 'application/json' })
-    if (!response.writableEnded) response.end(JSON.stringify({ error: { message: 'Local T gateway request failed.' } }))
+    if (!response.writableEnded) response.end(JSON.stringify({ error: { code: transportIssue, message } }))
   }
 })
 server.listen(port, '127.0.0.1')
