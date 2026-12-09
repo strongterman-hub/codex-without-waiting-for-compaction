@@ -1,4 +1,4 @@
-# Codex Without Waiting for Compaction
+# Codex Without Waiting for Compaction — Context Curator
 
 **不再等待压缩。** T（Context Curator）在 Codex 长会话中提前审查旧上下文，合适时把完整的历史交互从后续模型请求中移出。
 
@@ -30,12 +30,18 @@ The gateway listens on `127.0.0.1` and sends authenticated Codex requests to Ope
 
 ## Terminal-Bench 2.1
 
-In an earlier DeepSeek Harness (DSH) experiment, each arm kept one continuous session across the same ordered sequence of 89 [Terminal-Bench 2.1](https://www.tbench.ai/news/terminal-bench-2-1) tasks. Both arms used the provider model ID `deepseek-flash` at max reasoning. The treatment enabled the earlier T implementation with an exposure threshold of 7.2.
+In this historical experiment, each arm of DeepSeek Harness (DSH `0.2.2-rc.5`) kept one continuous session across the same ordered sequence of 89 [Terminal-Bench 2.1](https://www.tbench.ai/news/terminal-bench-2-1) tasks. Both arms used **DeepSeek-V4.1-Flash-1017** at max reasoning through the official `deepseek-flash` API. The treatment enabled the earlier T implementation with an exposure threshold of 7.2. [DeepSeek model documentation](https://api-docs.deepseek.com/quick_start/pricing/)
 
 | Metric | DSH | DSH + T |
 | --- | ---: | ---: |
 | Tasks passed | 74/89 (83.1%) | 77/89 (86.5%) |
+| Native DSH compaction events | 8 | 0 |
 | Median peak foreground input per task | 509,540 tokens | 194,456 tokens |
+| Total foreground input, including cached input | 1,005,784,670 tokens | 431,205,545 tokens |
+| Foreground model requests, including native compaction calls | 2,361 | 3,093 |
+| **Final settled model cost for the full run** | **¥82.83** | **¥71.64** |
+
+The final totals use settled usage at the run's recorded rates and cover all logged attempts, including background T review. Other metrics cover the 89 matched tasks.
 
 Six tasks passed only with T and three passed only without it. These figures describe the historical DSH run. An audit found that T read already-finalized verifier outcomes at two positions, so later tasks may have been affected and the pass-rate difference does not establish a causal effect. This Codex release has been checked for request-level context removal and has yet to be evaluated on the full benchmark.
 
