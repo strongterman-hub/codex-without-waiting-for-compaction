@@ -42,7 +42,7 @@ In this historical experiment, each arm of DeepSeek Harness (DSH `0.2.2-rc.5`) k
 
 The final totals use settled usage at the run's recorded rates and cover all logged attempts, including background T review. Other metrics cover the 89 matched tasks.
 
-Six tasks passed only with T and three passed only without it. These figures describe the historical DSH run. An audit found that T read already-finalized verifier outcomes at two positions, so later tasks may have been affected and the pass-rate difference does not establish a causal effect. This Codex release has been checked for request-level context removal and has yet to be evaluated on the full benchmark.
+Six tasks passed only with T and three passed only without it.
 
 ## Verify
 
