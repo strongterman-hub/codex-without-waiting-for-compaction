@@ -91,6 +91,31 @@ test('status shows audit events in the same request window as occupancy samples'
   assert.equal(store.status('other-session', 50).activity[0].kind, 'failure')
 })
 
+test('base64 from tool images does not trigger pressure and measured usage drives occupancy and exposure', async t => {
+  const { store, runtime } = fixture(t)
+  store.setPolicy(session, { capacityTriggerPercent: 30, windowTokens: 475_000, pressurePercent: 80 })
+  const state = store.load(session)
+  state.scale = 0.25
+  store.save(session, state)
+  const screenshot = size => ({ type: 'custom_tool_call_output', call_id: 'screenshot', output: [
+    { type: 'input_image', image_url: 'data:image/png;base64,' + 'A'.repeat(size) },
+  ] })
+  const withImage = size => payload([...original.slice(0, -1),
+    { type: 'custom_tool_call', name: 'screenshot', call_id: 'screenshot', input: '' }, screenshot(size), goal])
+  let reviews = 0
+  const reviewOnce = (...args) => { reviews++; return ask(...args) }
+  const small = await runtime.prepare('responses', withImage(400), identity, reviewOnce)
+  const large = await runtime.prepare('responses', withImage(7_000_000), identity, reviewOnce)
+  assert.equal(large.after.tokens, small.after.tokens)
+  assert.equal(large.pressure, false)
+  runtime.accepted(large, { input_tokens: 106_148 })
+  const status = store.status(session, 20)
+  assert.equal(status.samples[0].actualTokens, 106_148)
+  assert.equal(status.samples[0].occupancy, 106_148 / 475_000)
+  assert.equal(status.schedule.exposure, 106_148 / 475_000)
+  assert.equal(reviews, 0)
+})
+
 test('offload only removes complete exchanges, survives reopen, and retains originals for explicit lookup', async t => {
   const { store, runtime } = fixture(t)
   assert.equal(requestIdentity(new Headers({ session_id: session }), {}).session, session)

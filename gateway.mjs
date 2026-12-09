@@ -411,7 +411,7 @@ const server = createServer(async (request, response) => {
   if (request.method === 'GET' && url.pathname === '/health') {
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
       ready: true, pilotOnly, curator: true, namedSessions: true, bufferedModelCatalog: true, markerFreeOffload: true,
-      largeRequestBodyPipe: true,
+      largeRequestBodyPipe: true, measuredOccupancy: true,
     }))
     return
   }

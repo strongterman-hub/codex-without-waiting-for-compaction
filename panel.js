@@ -126,10 +126,10 @@ function chart({ samples, capacity, windowSize }) {
   context.scale(dpr, dpr)
   const style = getComputedStyle(document.documentElement)
   const left = 35, right = width - 10, top = 12, floor = height - 19
-  const max = Math.max(1, ...samples.map(point => point.occupancy))
+  const max = Math.ceil(Math.max(1, ...samples.map(point => point.occupancy)))
   const y = occupancy => floor - (floor - top) * occupancy / max
   context.font = '11px Segoe UI, sans-serif'
-  for (const tick of [0, .25, .5, .75, 1]) {
+  for (const tick of [0, max / 4, max / 2, max * 3 / 4, max]) {
     context.strokeStyle = style.getPropertyValue('--line')
     context.beginPath()
     context.moveTo(left, y(tick))
@@ -168,7 +168,9 @@ function chart({ samples, capacity, windowSize }) {
 function render(data) {
   showPolicy(data.policy)
   $('workspaceRoot').disabled = !selected
-  plot = { samples: data.samples.slice(-range), capacity: data.policy.capacityTriggerPercent, windowSize: range }
+  const samples = data.samples.slice(-range).map(sample => sample.actualTokens > 0 && sample.window > 0
+    ? { ...sample, occupancy: sample.actualTokens / sample.window } : sample)
+  plot = { samples, capacity: data.policy.capacityTriggerPercent, windowSize: range }
   chart(plot)
   const windowLabel = '最近 ' + range + ' 次请求'
   $('samples').textContent = windowLabel + ' · ' + plot.samples.length + ' 个样本'

@@ -29,16 +29,25 @@ export function requestIdentity(headers, body) {
 }
 
 export function estimateRequest(body) {
-  const text = normalized({
+  let imageTokens = 0
+  const text = JSON.stringify({
     input: body.input, instructions: body.instructions, tools: body.tools,
     tool_choice: body.tool_choice, configuration: body.configuration,
+  }, (key, value) => {
+    if (key === 'encrypted_content') return undefined
+    if (key === 'image_url' && typeof value === 'string') {
+      // Image encodings are transport bytes. The actual vision usage arrives with the response.
+      imageTokens += 1024
+      return undefined
+    }
+    return value
   })
   let units = 0
   for (const char of text) {
     const value = char.codePointAt(0)
     units += value >= 0x2e80 ? 1 : /[\p{P}\p{S}]/u.test(char) ? 0.5 : 0.25
   }
-  return Math.ceil(units)
+  return Math.ceil(units) + imageTokens
 }
 
 export class CuratorStore {
@@ -59,7 +68,7 @@ export class CuratorStore {
   load(id) {
     const record = this.db.prepare('SELECT state FROM sessions WHERE id=?').get(id)
     return record ? JSON.parse(record.state) : {
-      step: 0, scale: 1, archive: [], index: emptyIndex(),
+      step: 0, archive: [], index: emptyIndex(),
       usage: { input: 0, cached: 0, output: 0, reasoning: 0 },
     }
   }
@@ -303,7 +312,7 @@ export class CuratorRuntime {
     const policy = this.store.policy(id)
     // Calibrated against Responses usage. The stock desktop's private pre-compaction estimate is not exposed.
     const raw = estimateRequest(body)
-    return { raw, tokens: Math.ceil(raw * state.scale), window: policy.windowTokens, reserved: 0,
+    return { raw, tokens: Math.ceil(raw * (state.foregroundEstimateScale ?? 1)), window: policy.windowTokens, reserved: 0,
       nativeThreshold: Math.ceil(policy.windowTokens * policy.pressurePercent / 100), boundary }
   }
 
@@ -384,32 +393,35 @@ export class CuratorRuntime {
         unit.entries.forEach(({ item }, index) => this.store.remember(id, unit.sources[index], item))
       }
       const schedule = this.#schedule(state, id)
+      const reportedTokens = Number(usage?.input_tokens)
+      const actual = Number.isFinite(reportedTokens) && reportedTokens > 0 ? reportedTokens : null
+      const counted = { ...after, tokens: actual ?? after.tokens }
       if (proposed.length) {
         const keys = new Set(state.archive.map(unit => normalized(unit.sources)))
         state.archive.push(...proposed.filter(unit => !keys.has(normalized(unit.sources))))
         if (state.ready?.job === ready.job) state.ready = null
-        schedule.rearmAfterReduction(measurement, after)
+        schedule.rearmAfterReduction(measurement, counted)
         this.store.event(id, 'applied', { job: ready.job, selected: proposed.length, removed: context.removed.length })
       }
       if (native) {
         state.beforeCompaction = measurement
         this.store.event(id, 'native_compaction', { boundary })
       } else {
-        if (state.beforeCompaction) schedule.rearmAfterReduction(state.beforeCompaction, after)
+        if (state.beforeCompaction) schedule.rearmAfterReduction(state.beforeCompaction, counted)
         state.beforeCompaction = null
-        schedule.observe({ step: ++state.step, tokens: after.tokens, window: after.window })
+        schedule.observe({ step: ++state.step, tokens: counted.tokens, window: counted.window })
       }
-      const actual = Number(usage?.input_tokens)
-      if (Number.isFinite(actual) && actual > 0 && after.raw > 0) {
+      if (actual !== null && after.raw > 0) {
         const ratio = Math.max(0.25, Math.min(4, actual / after.raw))
-        state.scale = state.scale * 0.75 + ratio * 0.25
+        state.foregroundEstimateScale = (state.foregroundEstimateScale ?? 1) * 0.75 + ratio * 0.25
       }
       state.schedule = schedule.snapshot()
       const view = workingView(context.body.input, { completeToolExchanges: true })
-      const eligible = schedule.eligible(after, [...view.values()].some(unit => !unit.protected))
+      const eligible = schedule.eligible(counted, [...view.values()].some(unit => !unit.protected))
       if (pressure || native) schedule.settlePressure(boundary)
       if (!pressure && !native && eligible.reasons.length && [...view.values()].some(unit => !unit.protected)) {
-        next = { trigger: eligible, packet: { ...triggerPacket(after, eligible), measurement_source: 'gateway_estimate',
+        next = { trigger: eligible, packet: { ...triggerPacket(counted, eligible),
+          measurement_source: actual === null ? 'gateway_estimate' : 'response_input_usage',
           pressure_source: 'gateway_threshold' }, input: context.body.input, intent: context.intent,
           model: context.body.model, unified: this.store.policy(id).reviewMode === 'unified',
           workspaceRoot: this.store.policy(id).workspaceRoot }
@@ -425,8 +437,8 @@ export class CuratorRuntime {
       state.schedule = schedule.snapshot()
       this.store.event(id, 'sample', {
         estimatedTokens: after.tokens, nativeThreshold: after.nativeThreshold, window: after.window,
-        actualTokens: Number.isFinite(actual) && actual > 0 ? actual : null, before: measurement.tokens,
-        occupancy: after.tokens / after.window, exposure: state.schedule.exposure, compact: native,
+        actualTokens: actual, before: measurement.tokens,
+        occupancy: counted.tokens / counted.window, exposure: state.schedule.exposure, compact: native,
       })
       this.store.save(id, state)
     })
