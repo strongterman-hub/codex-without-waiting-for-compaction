@@ -1,0 +1,10 @@
+*.jsonl
+*.sqlite
+*.sqlite-*
+*.exe
+*.zip
+*.log
+.env
+.env.*
+dist/
+node_modules/

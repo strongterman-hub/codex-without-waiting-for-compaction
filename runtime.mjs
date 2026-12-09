@@ -1,0 +1,439 @@
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { homedir } from 'node:os'
+import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
+import { ReviewSchedule, emptyIndex, triggerPacket } from './vendor/dsh-context-curator/review.mjs'
+import { hash, review, workingView } from './curator.mjs'
+
+export const defaults = {
+  exposureThreshold: 7.2, capacityTriggerPercent: 30, pressurePercent: 80,
+  windowTokens: 475_000, reviewMode: 'two-stage', reviewEffort: 'high',
+  workspaceRoot: '',
+  inputRate: 0, cachedInputRate: 0, outputRate: 0,
+}
+const sessionPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const normalized = value => JSON.stringify(value)
+const ephemeralError = error => /upstream_transport|upstream_(408|429|5\d\d)|TimeoutError/.test(error.message ?? '')
+  || error.name === 'TimeoutError' || error.name === 'AbortError'
+const isHostCompaction = (route, body) => route === 'responses/compact'
+  || body.input.some(item => item.type === 'compaction_trigger')
+
+export function requestIdentity(headers, body) {
+  let metadata
+  try { metadata = JSON.parse(headers.get('x-codex-turn-metadata') ?? '{}') } catch { metadata = {} }
+  const session = [headers.get('session_id'), metadata.thread_id, metadata.session_id, body.prompt_cache_key]
+    .find(value => typeof value === 'string' && sessionPattern.test(value))
+  return session ? { session: session.toLowerCase(), turn: typeof metadata.turn_id === 'string' ? metadata.turn_id : null } : null
+}
+
+export function estimateRequest(body) {
+  const text = normalized({
+    input: body.input, instructions: body.instructions, tools: body.tools,
+    tool_choice: body.tool_choice, configuration: body.configuration,
+  })
+  let units = 0
+  for (const char of text) {
+    const value = char.codePointAt(0)
+    units += value >= 0x2e80 ? 1 : /[\p{P}\p{S}]/u.test(char) ? 0.5 : 0.25
+  }
+  return Math.ceil(units)
+}
+
+export class CuratorStore {
+  constructor(directory = process.env.CODEX_CURATOR_STATE || join(process.env.LOCALAPPDATA || homedir(), 'CodexContextCurator')) {
+    mkdirSync(directory, { recursive: true })
+    this.db = new DatabaseSync(join(directory, 'curator.sqlite'))
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, updated INTEGER NOT NULL, state TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, time INTEGER NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS events_by_session ON events(session, sequence);
+      CREATE TABLE IF NOT EXISTS requests (session TEXT NOT NULL, digest TEXT NOT NULL, PRIMARY KEY(session, digest));
+      CREATE TABLE IF NOT EXISTS sources (session TEXT NOT NULL, id TEXT NOT NULL, text TEXT NOT NULL, PRIMARY KEY(session, id));
+      CREATE TABLE IF NOT EXISTS settings (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+    `)
+  }
+
+  load(id) {
+    const record = this.db.prepare('SELECT state FROM sessions WHERE id=?').get(id)
+    return record ? JSON.parse(record.state) : {
+      step: 0, scale: 1, archive: [], index: emptyIndex(),
+      usage: { input: 0, cached: 0, output: 0, reasoning: 0 },
+    }
+  }
+
+  save(id, state) {
+    this.db.prepare('INSERT INTO sessions VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET updated=excluded.updated,state=excluded.state').run(id, Date.now(), normalized(state))
+  }
+
+  event(id, kind, data = {}) {
+    this.db.prepare('INSERT INTO events(session,time,kind,data) VALUES(?,?,?,?)').run(id, Date.now(), kind, normalized(data))
+  }
+
+  atomic(action) {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = action()
+      this.db.exec('COMMIT')
+      return result
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  first(id, key) {
+    return this.db.prepare('INSERT OR IGNORE INTO requests VALUES(?,?)').run(id, key).changes > 0
+  }
+
+  remember(id, source, item) {
+    if (item.type === 'reasoning') return
+    const serialized = normalized(item)
+    // Keep textual and tool evidence. Attachments remain in the original Codex transcript.
+    const containsAttachment = item.content?.some?.(part => ['input_image', 'input_file', 'input_audio'].includes(part.type))
+    if (!containsAttachment) this.db.prepare('INSERT OR IGNORE INTO sources VALUES(?,?,?)').run(id, source, serialized)
+  }
+
+  policy(id = '') {
+    const get = key => JSON.parse(this.db.prepare('SELECT value FROM settings WHERE id=?').get(key)?.value ?? '{}')
+    return { ...defaults, ...get(''), ...(id ? get(id) : {}) }
+  }
+
+  setPolicy(id, patch) {
+    const previous = this.policy(id)
+    const next = { ...previous }
+    for (const key of Object.keys(defaults)) if (Object.hasOwn(patch, key)) next[key] = patch[key]
+    if (!Number.isFinite(next.exposureThreshold) || next.exposureThreshold <= 0 || next.exposureThreshold > 1000
+      || !Number.isInteger(next.capacityTriggerPercent) || next.capacityTriggerPercent < 1 || next.capacityTriggerPercent > 99
+      || !Number.isInteger(next.pressurePercent) || next.pressurePercent < 1 || next.pressurePercent > 99
+      || !Number.isInteger(next.windowTokens) || next.windowTokens < 1024 || next.windowTokens > 10_000_000
+      || !['two-stage', 'unified'].includes(next.reviewMode)
+      || !['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(next.reviewEffort)
+      || typeof next.workspaceRoot !== 'string' || next.workspaceRoot.length > 500
+      || (Object.hasOwn(patch, 'workspaceRoot') && (!id || !sessionPattern.test(id)))
+      || ['inputRate', 'cachedInputRate', 'outputRate'].some(key => !Number.isFinite(next[key]) || next[key] < 0)) {
+      throw new RangeError('Invalid Curator settings')
+    }
+    const overrides = JSON.parse(this.db.prepare('SELECT value FROM settings WHERE id=?').get(id)?.value ?? '{}')
+    for (const [key, value] of Object.entries(patch)) if (Object.hasOwn(defaults, key)) overrides[key] = value
+    this.db.prepare('INSERT INTO settings VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(id, normalized(overrides))
+    return this.policy(id)
+  }
+
+  sessions() {
+    return this.db.prepare('SELECT id, updated FROM sessions ORDER BY updated DESC').all()
+  }
+
+  status(id, limit) {
+    const state = this.load(id)
+    const sampleRows = this.db.prepare(`SELECT * FROM events WHERE session=? AND kind='sample'
+      ORDER BY sequence DESC LIMIT ?`).all(id, limit ? limit + 1 : -1)
+    // Logs like an offload can be written before the corresponding request sample.
+    const afterSequence = limit && sampleRows.length > limit ? sampleRows.pop().sequence : 0
+    const activityLimit = limit && sampleRows.length ? -1 : 100
+    const activity = this.db.prepare(`SELECT * FROM events WHERE session=? AND sequence>? AND kind IN
+      ('triggered','completed','applied','skipped','failure','pressure_wait','native_compaction','repair')
+      ORDER BY sequence DESC LIMIT ?`).all(id, afterSequence, activityLimit)
+      .map(row => ({ at: row.time, kind: row.kind, ...JSON.parse(row.data) }))
+    const samples = sampleRows.reverse().map(row => ({ at: row.time, ...JSON.parse(row.data) }))
+    const policy = this.policy(id)
+    const usage = state.usage
+    const estimate = (Math.max(0, usage.input - usage.cached) * policy.inputRate
+      + usage.cached * policy.cachedInputRate + usage.output * policy.outputRate) / 1_000_000
+    return { policy, samples, activity, activityWindow: limit ?? null, usage,
+      estimatedCost: [policy.inputRate, policy.cachedInputRate, policy.outputRate].some(Boolean) ? estimate : null,
+      schedule: state.schedule, archived: state.archive.length,
+      job: state.active ? { id: state.active.id, stage: state.active.stage, waiting: Boolean(state.pending) } : null,
+    }
+  }
+
+  lookup(id, { ref, query, limit = 6 } = {}) {
+    if (!sessionPattern.test(id ?? '')) return []
+    const index = this.load(id).index
+    const sources = this.db.prepare('SELECT text FROM sources WHERE session=? AND id=?')
+    const item = source => {
+      const row = sources.get(id, source)
+      return row && { source, original: row.text.slice(0, 4200) }
+    }
+    if (ref?.startsWith('source:')) return [item(ref)].filter(Boolean)
+    const matching = Object.entries(index.experiences).filter(([key, entry]) =>
+      ref ? key === ref : (entry.object + ' ' + (index.themes[entry.theme_ref]?.name ?? ''))
+        .toLowerCase().includes((query ?? '').trim().toLowerCase()))
+    const cap = Math.max(1, Math.min(Number(limit) || 6, 12))
+    return matching.slice(0, cap).map(([key, entry]) => ({
+      ref: key, object: entry.object, theme: index.themes[entry.theme_ref]?.name ?? null,
+      originals: Object.entries(index.associations).filter(([, refs]) => refs.includes(key))
+        .slice(0, 4).map(([source]) => item(source)).filter(Boolean),
+    }))
+  }
+}
+
+function currentIntent(view) {
+  const current = [...view.values()].at(-1)
+  if (!current) return null
+  const user = current.entries[0].item
+  return hash(normalized(user.content))
+}
+
+function matchingUnits(view, sets) {
+  const bySources = new Map(sets.map(entry => [normalized(entry.sources), entry]))
+  return [...view.values()].flatMap(unit => {
+    if (unit.protected) return []
+    const indexed = bySources.get(normalized(unit.sources))
+    return indexed ? [{ unit, indexed }] : []
+  })
+}
+
+function addUsage(totals, next = {}) {
+  totals.input += Number(next.input_tokens) || 0
+  totals.cached += Number(next.input_tokens_details?.cached_tokens) || 0
+  totals.output += Number(next.output_tokens) || 0
+  totals.reasoning += Number(next.output_tokens_details?.reasoning_tokens) || 0
+}
+
+async function waitFor(job, signal) {
+  if (!job || !signal) return job
+  signal.throwIfAborted()
+  let abort
+  try {
+    const interrupted = new Promise((_, reject) => {
+      abort = () => reject(signal.reason)
+      signal.addEventListener('abort', abort, { once: true })
+    })
+    return await Promise.race([job, interrupted])
+  } finally {
+    signal.removeEventListener('abort', abort)
+  }
+}
+
+export class CuratorRuntime {
+  #sessions = new Map()
+  #running = new Map()
+
+  constructor(store) { this.store = store }
+
+  #state(id) {
+    if (!this.#sessions.has(id)) this.#sessions.set(id, this.store.load(id))
+    return this.#sessions.get(id)
+  }
+
+  #schedule(state, id) {
+    const policy = this.store.policy(id)
+    return new ReviewSchedule(state.schedule, policy.exposureThreshold, policy.capacityTriggerPercent)
+  }
+
+  #start(id, state, candidate, ask) {
+    if (this.#running.has(id) || state.active) return
+    const schedule = this.#schedule(state, id)
+    schedule.admit(candidate.trigger)
+    state.schedule = schedule.snapshot()
+    state.active = { ...candidate, id: randomUUID(), checkpoint: {}, stage: 'queued',
+      index: structuredClone(state.index) }
+    state.pending = null
+    this.store.atomic(() => {
+      for (const unit of workingView(candidate.input, { completeToolExchanges: true }).values()) {
+        unit.entries.forEach(({ item }, index) => this.store.remember(id, unit.sources[index], item))
+      }
+      this.store.save(id, state)
+      this.store.event(id, 'triggered', { job: state.active.id, ...candidate.packet })
+    })
+    return this.#resume(id, state, ask)
+  }
+
+  #resume(id, state, ask) {
+    if (!state.active || this.#running.has(id)) return this.#running.get(id)
+    const active = state.active
+    const runAttempt = async () => {
+      try {
+        const result = await review(active.input, async (instructions, packet, stage, options) => {
+          active.stage = stage
+          this.store.save(id, state)
+          const answer = await ask(active.model, instructions, packet, stage, {
+            ...options, workspaceRoot: options?.lookup ? active.workspaceRoot : undefined,
+          })
+          addUsage(state.usage, answer.usage)
+          this.store.event(id, 'stage_usage', { job: active.id, stage, usage: answer.usage, elapsedMs: answer.elapsedMs })
+          return answer.text
+        }, {
+          pilotOnly: false, completeToolExchanges: true, trigger: active.packet, priorIndex: active.index,
+          jobId: active.id, checkpoint: active.checkpoint, unified: active.unified,
+          evidenceLookup: query => this.store.lookup(id, query),
+          save: (update, event, data) => this.store.atomic(() => {
+            Object.assign(active.checkpoint, update)
+            if (update.analysis) state.index = update.analysis.index
+            this.store.save(id, state)
+            this.store.event(id, event, { job: active.id, ...data })
+          }),
+        })
+        if (result?.index) state.index = result.index
+        const units = (result?.units ?? []).map(unit => ({ ref: unit.ref, sources: unit.sources }))
+        // A ready decision stays bound to its original intent. The index remains useful after a task switch.
+        state.ready = { job: active.id, intent: active.intent, units }
+        state.active = null
+        this.store.atomic(() => {
+          this.store.save(id, state)
+          this.store.event(id, 'completed', { job: active.id, selected: units.length })
+        })
+        return false
+      } catch (error) {
+        const retry = ephemeralError(error) && !active.checkpoint.repairing
+        this.store.event(id, retry ? 'attempt_failed' : 'failure', {
+          job: active.id, stage: active.stage, issue: /^[a-z_0-9]+$/i.test(error.message) ? error.message : error.name,
+        })
+        if (!retry) state.active = null
+        this.store.save(id, state)
+        return retry
+      }
+    }
+    const runUntilSettled = async () => {
+      let interval = 1000
+      while (await runAttempt()) {
+        await delay(interval)
+        interval = Math.min(interval * 2, 20_000)
+      }
+    }
+    const running = runUntilSettled().finally(() => this.#running.delete(id))
+    this.#running.set(id, running)
+    return running
+  }
+
+  #measure(body, state, id, boundary) {
+    const policy = this.store.policy(id)
+    // Calibrated against Responses usage. The stock desktop's private pre-compaction estimate is not exposed.
+    const raw = estimateRequest(body)
+    return { raw, tokens: Math.ceil(raw * state.scale), window: policy.windowTokens, reserved: 0,
+      nativeThreshold: Math.ceil(policy.windowTokens * policy.pressurePercent / 100), boundary }
+  }
+
+  async prepare(route, body, identity, ask, signal) {
+    if (!identity || !Array.isArray(body.input) || body.previous_response_id || body.conversation
+      || body.input.some(item => !item || typeof item.type !== 'string') || !body.model) return null
+    const id = identity.session
+    const state = this.#state(id)
+    const boundary = hash(normalized({ turn: identity.turn, route, model: body.model, input: body.input,
+      instructions: body.instructions, tools: body.tools }))
+    const native = isHostCompaction(route, body)
+    const projected = workingView(body.input, { completeToolExchanges: true })
+    const intent = currentIntent(projected)
+    let visible = this.#filter(body, projected, state.archive)
+    let measurement = this.#measure(visible.body, state, id, boundary)
+    const policy = this.store.policy(id)
+    const pick = () => {
+      const view = workingView(visible.body.input, { completeToolExchanges: true })
+      const hasMaterial = [...view.values()].some(unit => !unit.protected)
+      const trigger = this.#schedule(state, id).eligible(measurement, hasMaterial)
+      if (native && state.schedule?.pressureBoundary !== boundary && !trigger.reasons.includes('native_pressure')) {
+        trigger.reasons.unshift('native_pressure')
+      }
+      if (!trigger.reasons.length || !hasMaterial) return null
+      return { trigger, packet: { ...triggerPacket(measurement, trigger), measurement_source: 'gateway_estimate',
+        pressure_source: native ? 'codex_compaction_request' : 'gateway_threshold' },
+      input: visible.body.input, intent, model: body.model, unified: policy.reviewMode === 'unified',
+      workspaceRoot: policy.workspaceRoot }
+    }
+    if (state.active) this.#resume(id, state, ask)
+    const candidate = pick()
+    const pressure = candidate?.trigger.reasons[0] === 'native_pressure'
+    if (pressure) {
+      const begin = Date.now()
+      const work = this.#running.get(id) ?? (!state.ready && this.#start(id, state, candidate, ask))
+      if (work) await waitFor(work, signal)
+      this.store.event(id, 'pressure_wait', { ms: Date.now() - begin, native })
+    }
+
+    let proposed = []
+    const ready = state.ready
+    if (ready && !state.active) {
+      if (ready.intent === intent) {
+        proposed = matchingUnits(projected, ready.units).map(({ indexed }) => indexed)
+      }
+      if (!proposed.length) {
+        state.ready = null
+        this.store.event(id, 'skipped', {
+          job: ready.job, reason: ready.intent !== intent ? 'goal_changed'
+            : ready.units.length ? 'source_changed' : 'keep_all',
+        })
+        this.store.save(id, state)
+      }
+    }
+    if (proposed.length) visible = this.#filter(body, projected, [...state.archive, ...proposed])
+    const after = this.#measure(visible.body, state, id, boundary)
+    if (pressure) this.store.event(id, 'pressure_remeasured', { before: measurement.tokens, after: after.tokens,
+      threshold: after.nativeThreshold, nativeAlreadyRequested: native })
+    return { id, state, boundary, native, body: visible.body, removed: visible.removed, proposed, ready,
+      measurement, after, projected, ask, candidate, pressure, intent }
+  }
+
+  #filter(body, view, archive) {
+    const matching = matchingUnits(view, archive)
+    if (!matching.length) return { body, removed: [] }
+    const removed = new Set(matching.flatMap(({ unit }) => unit.entries.map(entry => entry.position)))
+    const input = body.input.filter((_, position) => !removed.has(position))
+    return { body: { ...body, input }, removed: [...removed] }
+  }
+
+  accepted(context, usage) {
+    if (!context) return
+    const { id, state, boundary, native, measurement, after, projected, proposed, ready, ask, pressure } = context
+    let next
+    this.store.atomic(() => {
+      if (!this.store.first(id, boundary)) return
+      for (const unit of projected.values()) {
+        unit.entries.forEach(({ item }, index) => this.store.remember(id, unit.sources[index], item))
+      }
+      const schedule = this.#schedule(state, id)
+      if (proposed.length) {
+        const keys = new Set(state.archive.map(unit => normalized(unit.sources)))
+        state.archive.push(...proposed.filter(unit => !keys.has(normalized(unit.sources))))
+        if (state.ready?.job === ready.job) state.ready = null
+        schedule.rearmAfterReduction(measurement, after)
+        this.store.event(id, 'applied', { job: ready.job, selected: proposed.length, removed: context.removed.length })
+      }
+      if (native) {
+        state.beforeCompaction = measurement
+        this.store.event(id, 'native_compaction', { boundary })
+      } else {
+        if (state.beforeCompaction) schedule.rearmAfterReduction(state.beforeCompaction, after)
+        state.beforeCompaction = null
+        schedule.observe({ step: ++state.step, tokens: after.tokens, window: after.window })
+      }
+      const actual = Number(usage?.input_tokens)
+      if (Number.isFinite(actual) && actual > 0 && after.raw > 0) {
+        const ratio = Math.max(0.25, Math.min(4, actual / after.raw))
+        state.scale = state.scale * 0.75 + ratio * 0.25
+      }
+      state.schedule = schedule.snapshot()
+      const view = workingView(context.body.input, { completeToolExchanges: true })
+      const eligible = schedule.eligible(after, [...view.values()].some(unit => !unit.protected))
+      if (pressure || native) schedule.settlePressure(boundary)
+      if (!pressure && !native && eligible.reasons.length && [...view.values()].some(unit => !unit.protected)) {
+        next = { trigger: eligible, packet: { ...triggerPacket(after, eligible), measurement_source: 'gateway_estimate',
+          pressure_source: 'gateway_threshold' }, input: context.body.input, intent: context.intent,
+          model: context.body.model, unified: this.store.policy(id).reviewMode === 'unified',
+          workspaceRoot: this.store.policy(id).workspaceRoot }
+        if (state.active || this.#running.has(id)) {
+          const pending = state.pending
+          state.pending = { ...next, queuedAt: pending?.intent === next.intent ? pending.queuedAt : Date.now() }
+          this.store.event(id, 'queued', { reasons: next.trigger.reasons })
+          next = null
+        }
+      } else {
+        state.pending = null
+      }
+      state.schedule = schedule.snapshot()
+      this.store.event(id, 'sample', {
+        estimatedTokens: after.tokens, nativeThreshold: after.nativeThreshold, window: after.window,
+        actualTokens: Number.isFinite(actual) && actual > 0 ? actual : null, before: measurement.tokens,
+        occupancy: after.tokens / after.window, exposure: state.schedule.exposure, compact: native,
+      })
+      this.store.save(id, state)
+    })
+    if (next) this.#start(id, state, next, ask)
+  }
+
+  rejected(context) {
+    if (context?.proposed.length) this.store.event(context.id, 'forward_failed', { job: context.ready?.job })
+  }
+}

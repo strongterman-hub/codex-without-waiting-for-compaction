@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Context Curator</title>
+  <link rel="stylesheet" href="/curator/panel.css">
+  <script type="module" src="/curator/panel.js"></script>
+</head>
+<body>
+  <main>
+    <header class="topbar">
+      <div><h1>Context Curator</h1><p>Codex 会话的上下文审查记录</p></div>
+      <div class="conversation">
+        <label class="session">Codex 会话<select id="session" aria-label="Codex 会话"></select></label>
+        <input id="session-search" type="search" placeholder="按聊天标题查找" aria-label="按聊天标题查找">
+        <div class="conversation-detail"><span id="session-details"></span><a id="open-chat" hidden>打开聊天 ↗</a></div>
+      </div>
+    </header>
+    <section class="sheet policy" aria-labelledby="policy">
+      <div class="section-head"><div><h2 id="policy">触发设置</h2><p id="policy-scope"></p></div><span id="save-status" role="status"></span></div>
+      <div class="settings">
+        <div class="setting">
+          <details><summary>交互累计 <span aria-hidden="true">ⓘ</span></summary><p>每个已完成的模型请求增加当时的占用率。达到阈值时可以发起审查。</p></details>
+          <div class="controls"><input type="range" id="exposure-slider" min="0" max="2" step="1" aria-label="交互累计预设"><input class="number" id="exposureThreshold" type="number" min="0.01" max="1000" step="0.01" aria-label="交互累计自定义值"></div>
+          <div class="stops" data-key="exposureThreshold"><button data-value="4.8">4.8</button><button data-value="7.2">7.2</button><button data-value="9.6">9.6</button></div>
+        </div>
+        <div class="setting">
+          <details><summary>上下文容量 <span aria-hidden="true">ⓘ</span></summary><p>设置初始水位，后续每升高 10 个百分点出现一个水位。被采用的卸载可以重新启用跌破的水位。</p></details>
+          <div class="controls"><input type="range" id="capacity-slider" min="0" max="2" step="1" aria-label="容量预设"><div class="percent"><input class="number" id="capacityTriggerPercent" type="number" min="1" max="99" step="1" aria-label="容量自定义百分比"><span>%</span></div></div>
+          <div class="stops" data-key="capacityTriggerPercent"><button data-value="20">20%</button><button data-value="30">30%</button><button data-value="50">50%</button></div>
+        </div>
+      </div>
+      <details class="advanced">
+        <summary>高级设置</summary>
+        <div class="advanced-fields">
+          <label>估算窗口（tokens）<input id="windowTokens" type="number" min="1024" max="10000000"></label>
+          <label>压力等待线（%）<input id="pressurePercent" type="number" min="1" max="99"></label>
+          <label>审查模式<select id="reviewMode"><option value="two-stage">两阶段</option><option value="unified">合并审查</option></select></label>
+          <label>审查推理强度<select id="reviewEffort"><option value="low">低</option><option value="medium">中</option><option value="high">高</option><option value="xhigh">很高</option></select></label>
+          <label>普通输入（元 / 百万 tokens）<input id="inputRate" type="number" min="0" step="0.01"></label>
+          <label>缓存输入（元 / 百万 tokens）<input id="cachedInputRate" type="number" min="0" step="0.01"></label>
+          <label>输出（元 / 百万 tokens）<input id="outputRate" type="number" min="0" step="0.01"></label>
+          <label>本会话只读项目目录<input id="workspaceRoot" type="text" placeholder="D:\工作区\项目"></label>
+        </div>
+      </details>
+    </section>
+    <section class="sheet chart-sheet">
+      <div class="section-head">
+        <div><h2>上下文占用</h2><p>按网关实际转发的模型请求估算</p></div>
+        <div class="range" id="range" role="group" aria-label="最近请求数">
+          <button data-limit="20" aria-label="最近 20 次请求" aria-pressed="false">20</button>
+          <button data-limit="50" aria-label="最近 50 次请求" aria-pressed="true">50</button>
+          <button data-limit="100" aria-label="最近 100 次请求" aria-pressed="false">100</button>
+        </div>
+      </div>
+      <canvas id="chart" height="210" role="img" aria-label="上下文占用趋势"></canvas>
+      <div class="chart-foot"><span id="samples"></span><span id="exposure"></span></div>
+    </section>
+    <section class="sheet activity">
+      <div class="section-head">
+        <div><h2 id="activity-heading">审查活动</h2><p id="activity-window"></p></div>
+        <span id="current-job" role="status"></span>
+      </div>
+      <div class="totals"><span id="usage"></span><span id="cost"></span><span id="archived"></span></div>
+      <ol id="events" tabindex="0" aria-labelledby="activity-heading"></ol>
+    </section>
+    <section class="sheet history">
+      <h2>历史召回</h2>
+      <form id="search"><input id="query" type="search" placeholder="搜索主题、经历或输入引用" aria-label="搜索历史"><button type="submit">查找</button></form>
+      <div id="matches" aria-live="polite"></div>
+    </section>
+  </main>
+</body>
+</html>
