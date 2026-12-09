@@ -38,7 +38,6 @@ In this historical experiment, each arm of DeepSeek Harness (DSH `0.2.2-rc.5`) k
 | Native DSH compaction events | 8 | 0 |
 | Median peak foreground input per task | 509,540 tokens | 194,456 tokens |
 | Total foreground input, including cached input | 1,005,784,670 tokens | 431,205,545 tokens |
-| Foreground model requests, including native compaction calls | 2,361 | 3,093 |
 | **Final settled model cost for the full run** | **¥82.83** | **¥71.64** |
 
 The final totals use settled usage at the run's recorded rates and cover all logged attempts, including background T review. Other metrics cover the 89 matched tasks.
