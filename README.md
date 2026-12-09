@@ -40,6 +40,8 @@ In this historical experiment, each arm of DeepSeek Harness (DSH `0.2.2-rc.5`) k
 | Total foreground input, including cached input | 1,005,784,670 tokens | 431,205,545 tokens |
 | **Final settled model cost for the full run** | **¥82.83** | **¥71.64** |
 
+![Peak context occupancy across 89 matched tasks. Median occupancy was 48.6% with DSH and 18.5% with DSH + T. Circles mark the eight tasks with native DSH compaction.](docs/terminal-bench-2-1-context-occupancy.png)
+
 The final totals use settled usage at the run's recorded rates and cover all logged attempts, including background T review. Other metrics cover the 89 matched tasks.
 
 Six tasks passed only with T and three passed only without it.
