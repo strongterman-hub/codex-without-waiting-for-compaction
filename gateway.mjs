@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { appendFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
+import { createServer as createPipeServer } from 'node:net'
 import { StringDecoder } from 'node:string_decoder'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -33,20 +35,40 @@ function upstreamHeaders(request) {
   return headers
 }
 
+async function openRequestBodyPipe(body) {
+  // Each curl config line has a size limit. A one-shot Windows pipe keeps the raw JSON in memory.
+  const address = '\\\\.\\pipe\\codex-curator-body-' + randomUUID()
+  const server = createPipeServer(socket => {
+    server.close()
+    socket.on('error', () => {})
+    socket.end(body)
+  })
+  server.listen(address)
+  await once(server, 'listening')
+  return { address, server }
+}
+
 async function sendUpstream(route, { method, headers, body, signal }) {
-  const process = spawn('curl.exe', [
-    '--disable', '--silent', '--no-buffer', '--include', '--suppress-connect-headers',
-    '--http1.1', '--compressed', '--connect-timeout', '20', '--max-time', '145', '--config', '-',
-  ], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, signal })
+  const bodyPipe = body === undefined ? null : await openRequestBodyPipe(body)
+  let process
+  try {
+    process = spawn('curl.exe', [
+      '--disable', '--silent', '--no-buffer', '--include', '--suppress-connect-headers',
+      '--http1.1', '--compressed', '--connect-timeout', '20', '--max-time', '145', '--config', '-',
+    ], { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, signal })
+  } catch (error) {
+    bodyPipe?.server.close()
+    throw error
+  }
   const exit = once(process, 'close')
   // Observe shutdown as well as stdout. Credentials are passed only through stdin.
-  exit.catch(() => {})
+  exit.finally(() => bodyPipe?.server.close()).catch(() => {})
   process.stdin.on('error', () => {})
   const config = [
     `url = ${JSON.stringify(destination + '/' + route)}`,
     `request = ${JSON.stringify(method)}`,
     ...[...headers].map(([key, value]) => `header = ${JSON.stringify(key + ': ' + value)}`),
-    ...(body === undefined ? [] : [`data-binary = ${JSON.stringify(body.toString())}`]),
+    ...(bodyPipe ? [`data-binary = ${JSON.stringify('@' + bodyPipe.address)}`] : []),
   ]
   process.stdin.end(config.join('\n') + '\n')
   const stream = process.stdout[Symbol.asyncIterator]()
@@ -389,6 +411,7 @@ const server = createServer(async (request, response) => {
   if (request.method === 'GET' && url.pathname === '/health') {
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
       ready: true, pilotOnly, curator: true, namedSessions: true, bufferedModelCatalog: true, markerFreeOffload: true,
+      largeRequestBodyPipe: true,
     }))
     return
   }
