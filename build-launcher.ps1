@@ -11,5 +11,6 @@ if (-not (Test-Path -LiteralPath $compiler)) {
 
 $source = Join-Path $PSScriptRoot 'Launcher.cs'
 & $compiler /nologo /target:winexe /platform:anycpu /optimize+ /codepage:65001 `
-    /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll ("/out:" + $Output) $source
+    /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll /reference:System.Management.dll `
+    ("/out:" + $Output) $source
 if ($LASTEXITCODE -ne 0) { throw "Launcher compilation failed with exit code $LASTEXITCODE." }

@@ -11,7 +11,7 @@ T is a local gateway for Codex on Windows. It reviews eligible older exchanges i
 ## Run on Windows
 
 1. Install Node.js 22.13 or newer and sign in to the Codex desktop app with ChatGPT. Download and extract the Windows ZIP from [Releases](https://github.com/strongterman-hub/codex-without-waiting-for-compaction/releases/latest).
-2. Double-click `Context Curator.exe` to start the gateway and open the panel. From a source checkout you can instead run `node gateway.mjs 16839` and open the [local panel](http://127.0.0.1:16839/curator).
+2. Double-click `Context Curator.exe` to restart the existing T gateway or start a fresh one, then open the panel. From a source checkout you can instead run `node gateway.mjs 16839` and open the [local panel](http://127.0.0.1:16839/curator).
 3. In PowerShell, from the extracted folder, register the provider and history MCP server. The bundled Codex runtime is used as a fallback when `codex.exe` is absent from `PATH`.
 
    ```powershell
