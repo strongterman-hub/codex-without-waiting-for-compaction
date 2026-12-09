@@ -15,7 +15,8 @@ import { ThreadDirectory } from './thread-directory.mjs'
 import { ModelCatalog } from './model-catalog.mjs'
 
 const destination = 'https://chatgpt.com/backend-api/codex'
-const maxRequestBytes = 24 * 1024 * 1024
+const maxPanelRequestBytes = 24 * 1024 * 1024
+const maxModelRequestBytes = 128 * 1024 * 1024
 const auditPath = new URL('./request-evidence.jsonl', import.meta.url)
 const headersToForward = [
   'authorization', 'chatgpt-account-id', 'openai-beta', 'originator',
@@ -108,23 +109,32 @@ async function sendUpstream(route, { method, headers, body, signal }) {
   }
 }
 
-async function readBody(request) {
+class RequestTooLarge extends Error {
+  constructor(bodyBytes, limitBytes) {
+    super(`Local T gateway received a request larger than its ${limitBytes / (1024 * 1024)} MiB limit.`)
+    this.bodyBytes = bodyBytes
+    this.limitBytes = limitBytes
+  }
+}
+
+async function readBody(request, limitBytes = maxPanelRequestBytes) {
+  const declaredBytes = Number(request.headers['content-length'])
+  if (declaredBytes > limitBytes) throw new RequestTooLarge(declaredBytes, limitBytes)
   const chunks = []
   let size = 0
-  for await (const chunk of request) {
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     size += chunk.length
-    if (size > maxRequestBytes) throw new Error('request_too_large')
+    if (size > limitBytes) throw new RequestTooLarge(size, limitBytes)
     chunks.push(chunk)
   }
-  return Buffer.concat(chunks)
+  return Buffer.concat(chunks, size)
 }
 
 function evidenceMarkers(body) {
-  const text = typeof body === 'string' ? body : body.toString('utf8')
   return {
-    old: text.includes(pilot.old),
-    needed: text.includes(pilot.needed),
-    goal: text.includes(pilot.goal),
+    old: body.includes(pilot.old),
+    needed: body.includes(pilot.needed),
+    goal: body.includes(pilot.goal),
   }
 }
 
@@ -263,7 +273,7 @@ async function forward(request, response, route, search, { pilotOnly, full, runt
   response.once('close', () => {
     if (!response.writableFinished) controller.abort()
   })
-  const incoming = request.method === 'POST' ? await readBody(request) : undefined
+  const incoming = request.method === 'POST' ? await readBody(request, maxModelRequestBytes) : undefined
   let outbound = incoming
   let decision
   let reviewIssue
@@ -378,7 +388,7 @@ async function forward(request, response, route, search, { pilotOnly, full, runt
       else runtime.rejected(context)
     }
     if (route === 'responses') await audit({
-      route, status: upstream.status, completed,
+      route, status: upstream.status, completed, bodyBytes: incoming.length,
       selected: decision?.selected ?? context?.proposed.map(unit => unit.ref) ?? [],
       removed: decision?.removed ?? context?.removed ?? [], reviewIssue,
       itemCounts, removalOnly, changed: outbound !== incoming, receivedHash: hash(incoming), sentHash: hash(outbound),
@@ -411,7 +421,7 @@ const server = createServer(async (request, response) => {
   if (request.method === 'GET' && url.pathname === '/health') {
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
       ready: true, pilotOnly, curator: true, namedSessions: true, bufferedModelCatalog: true, markerFreeOffload: true,
-      largeRequestBodyPipe: true, measuredOccupancy: true,
+      largeRequestBodyPipe: true, measuredOccupancy: true, maxModelRequestBytes,
     }))
     return
   }
@@ -424,7 +434,14 @@ const server = createServer(async (request, response) => {
   try {
     await forward(request, response, route, url.search, { pilotOnly, full: Boolean(match[1]), runtime })
   } catch (error) {
-    const status = error.message === 'request_too_large' ? 413 : 502
+    if (error instanceof RequestTooLarge) {
+      await audit({ route, status: 413, transportIssue: 'local_request_limit',
+        bodyBytes: error.bodyBytes, limitBytes: error.limitBytes })
+      response.writeHead(413, { 'content-type': 'application/json', connection: 'close' })
+        .end(JSON.stringify({ error: { code: 'local_request_limit', message: error.message } }))
+      return
+    }
+    const status = 502
     const cause = error.cause?.code ?? error.code
     const transportIssue = /^upstream_transport_\d+$/.test(error.message) ? error.message
       : typeof cause === 'string' && /^[A-Z_0-9]+$/.test(cause) ? cause : error.name
