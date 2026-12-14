@@ -14,7 +14,7 @@ function isMessage(item, role) {
   return item.type === 'message' && item.role === role
 }
 
-function isTextMessage(item) {
+export function isTextMessage(item) {
   return (isMessage(item, 'user') || isMessage(item, 'assistant'))
     && Array.isArray(item.content)
     && item.content.every(part => ['input_text', 'output_text'].includes(part.type))
@@ -36,12 +36,12 @@ export function sourceKeys(input) {
   })
 }
 
-const pairedCalls = new Map([
+export const pairedCalls = new Map([
   ['function_call', 'function_call_output'],
   ['custom_tool_call', 'custom_tool_call_output'],
   ['local_shell_call', 'local_shell_call_output'],
 ])
-const pairedOutputs = new Set(pairedCalls.values())
+export const pairedOutputs = new Set(pairedCalls.values())
 
 function completeTools(entries) {
   const calls = new Map()

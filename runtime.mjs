@@ -6,10 +6,11 @@ import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { ReviewSchedule, emptyIndex, triggerPacket } from './vendor/dsh-context-curator/review.mjs'
 import { hash, review, workingView } from './curator.mjs'
+import { captureSnapshot, hasSnapshotMaterial, reviewSnapshot, snapshotMatches } from './snapshot.mjs'
 
 export const defaults = {
   exposureThreshold: 7.2, capacityTriggerPercent: 30, pressurePercent: 80,
-  windowTokens: 475_000, reviewMode: 'two-stage', reviewEffort: 'high',
+  windowTokens: 475_000, reviewMode: 'snapshot', reviewEffort: 'high',
   workspaceRoot: '',
   inputRate: 0, cachedInputRate: 0, outputRate: 0,
 }
@@ -101,7 +102,8 @@ export class CuratorStore {
     if (item.type === 'reasoning') return
     const serialized = normalized(item)
     // Keep textual and tool evidence. Attachments remain in the original Codex transcript.
-    const containsAttachment = item.content?.some?.(part => ['input_image', 'input_file', 'input_audio'].includes(part.type))
+    const containsAttachment = [item.content, item.output].some(parts =>
+      Array.isArray(parts) && parts.some(part => ['input_image', 'input_file', 'input_audio'].includes(part?.type)))
     if (!containsAttachment) this.db.prepare('INSERT OR IGNORE INTO sources VALUES(?,?,?)').run(id, source, serialized)
   }
 
@@ -118,7 +120,7 @@ export class CuratorStore {
       || !Number.isInteger(next.capacityTriggerPercent) || next.capacityTriggerPercent < 1 || next.capacityTriggerPercent > 99
       || !Number.isInteger(next.pressurePercent) || next.pressurePercent < 1 || next.pressurePercent > 99
       || !Number.isInteger(next.windowTokens) || next.windowTokens < 1024 || next.windowTokens > 10_000_000
-      || !['two-stage', 'unified'].includes(next.reviewMode)
+      || !['snapshot', 'two-stage', 'unified'].includes(next.reviewMode)
       || !['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(next.reviewEffort)
       || typeof next.workspaceRoot !== 'string' || next.workspaceRoot.length > 500
       || (Object.hasOwn(patch, 'workspaceRoot') && (!id || !sessionPattern.test(id)))
@@ -158,24 +160,29 @@ export class CuratorStore {
     }
   }
 
-  lookup(id, { ref, query, limit = 6 } = {}) {
+  lookup(id, { ref, query, limit = 6, offset = 0, source_offset = 0 } = {}) {
     if (!sessionPattern.test(id ?? '')) return []
-    const index = this.load(id).index
+    const start = Number.isSafeInteger(offset) && offset > 0 ? offset : 0
     const sources = this.db.prepare('SELECT text FROM sources WHERE session=? AND id=?')
     const item = source => {
       const row = sources.get(id, source)
-      return row && { source, original: row.text.slice(0, 4200) }
+      return row && { source, original: row.text.slice(start, start + 4200),
+        ...(row.text.length > start + 4200 && { next_offset: start + 4200 }) }
     }
     if (ref?.startsWith('source:')) return [item(ref)].filter(Boolean)
+    const index = this.load(id).index
+    const needle = (query ?? '').trim().toLowerCase()
     const matching = Object.entries(index.experiences).filter(([key, entry]) =>
-      ref ? key === ref : (entry.object + ' ' + (index.themes[entry.theme_ref]?.name ?? ''))
-        .toLowerCase().includes((query ?? '').trim().toLowerCase()))
+      ref ? key === ref : [entry.object, index.themes[entry.theme_ref]?.name, entry.goal,
+        entry.circumstances, entry.constraints, entry.actions, entry.outcomes].join(' ').toLowerCase().includes(needle))
     const cap = Math.max(1, Math.min(Number(limit) || 6, 12))
-    return matching.slice(0, cap).map(([key, entry]) => ({
-      ref: key, object: entry.object, theme: index.themes[entry.theme_ref]?.name ?? null,
-      originals: Object.entries(index.associations).filter(([, refs]) => refs.includes(key))
-        .slice(0, 4).map(([source]) => item(source)).filter(Boolean),
-    }))
+    const first = Number.isSafeInteger(source_offset) && source_offset > 0 ? source_offset : 0
+    return matching.slice(0, cap).map(([key, entry]) => {
+      const links = Object.entries(index.associations).filter(([, refs]) => refs.includes(key))
+      return { ...entry, ref: key, theme: index.themes[entry.theme_ref]?.name ?? null,
+        originals: links.slice(first, first + 4).map(([source]) => item(source)).filter(Boolean),
+        ...(links.length > first + 4 && { next_source_offset: first + 4 }) }
+    })
   }
 }
 
@@ -187,12 +194,24 @@ function currentIntent(view) {
 }
 
 function matchingUnits(view, sets) {
-  const bySources = new Map(sets.map(entry => [normalized(entry.sources), entry]))
-  return [...view.values()].flatMap(unit => {
+  const snapshots = sets.filter(entry => entry.kind)
+  const bySources = new Map(sets.filter(entry => !entry.kind).map(entry => [normalized(entry.sources), entry]))
+  const legacy = [...view.values()].flatMap(unit => {
     if (unit.protected) return []
     const indexed = bySources.get(normalized(unit.sources))
     return indexed ? [{ unit, indexed }] : []
   })
+  return snapshots.length ? legacy.concat(snapshotMatches(view, snapshots)) : legacy
+}
+
+function reviewSource(projected, visible, policy) {
+  if (policy.reviewMode === 'snapshot') {
+    return hasSnapshotMaterial(projected, visible.removed)
+      ? { projected, removed: visible.removed } : null
+  }
+  const view = workingView(visible.body.input, { completeToolExchanges: true })
+  if (![...view.values()].some(unit => !unit.protected)) return null
+  return { input: visible.body.input, unified: policy.reviewMode === 'unified', workspaceRoot: policy.workspaceRoot }
 }
 
 function addUsage(totals, next = {}) {
@@ -238,11 +257,14 @@ export class CuratorRuntime {
     const schedule = this.#schedule(state, id)
     schedule.admit(candidate.trigger)
     state.schedule = schedule.snapshot()
-    state.active = { ...candidate, id: randomUUID(), checkpoint: {}, stage: 'queued',
+    const { projected, removed, ...job } = candidate
+    if (projected) job.snapshot = captureSnapshot(projected, removed, job.packet, state.index)
+    state.active = { ...job, id: randomUUID(), checkpoint: {}, stage: 'queued',
       index: structuredClone(state.index) }
     state.pending = null
     this.store.atomic(() => {
-      for (const unit of workingView(candidate.input, { completeToolExchanges: true }).values()) {
+      const view = projected ?? workingView(candidate.input, { completeToolExchanges: true })
+      for (const unit of view.values()) {
         unit.entries.forEach(({ item }, index) => this.store.remember(id, unit.sources[index], item))
       }
       this.store.save(id, state)
@@ -256,7 +278,8 @@ export class CuratorRuntime {
     const active = state.active
     const runAttempt = async () => {
       try {
-        const result = await review(active.input, async (instructions, packet, stage, options) => {
+        const run = active.snapshot ? reviewSnapshot : review
+        const result = await run(active.snapshot ?? active.input, async (instructions, packet, stage, options) => {
           active.stage = stage
           this.store.save(id, state)
           const answer = await ask(active.model, instructions, packet, stage, {
@@ -277,9 +300,9 @@ export class CuratorRuntime {
           }),
         })
         if (result?.index) state.index = result.index
-        const units = (result?.units ?? []).map(unit => ({ ref: unit.ref, sources: unit.sources }))
-        // A ready decision stays bound to its original intent. The index remains useful after a task switch.
-        state.ready = { job: active.id, intent: active.intent, units }
+        const units = active.snapshot ? result.units
+          : (result?.units ?? []).map(unit => ({ ref: unit.ref, sources: unit.sources }))
+        state.ready = { job: active.id, intent: active.intent, snapshot: Boolean(active.snapshot), units }
         state.active = null
         this.store.atomic(() => {
           this.store.save(id, state)
@@ -287,7 +310,8 @@ export class CuratorRuntime {
         })
         return false
       } catch (error) {
-        const retry = ephemeralError(error) && !active.checkpoint.repairing
+        const retry = ephemeralError(error) && !active.checkpoint.repairing && (active.retries ?? 0) < 2
+        if (retry) active.retries = (active.retries ?? 0) + 1
         this.store.event(id, retry ? 'attempt_failed' : 'failure', {
           job: active.id, stage: active.stage, issue: /^[a-z_0-9]+$/i.test(error.message) ? error.message : error.name,
         })
@@ -330,17 +354,15 @@ export class CuratorRuntime {
     let measurement = this.#measure(visible.body, state, id, boundary)
     const policy = this.store.policy(id)
     const pick = () => {
-      const view = workingView(visible.body.input, { completeToolExchanges: true })
-      const hasMaterial = [...view.values()].some(unit => !unit.protected)
-      const trigger = this.#schedule(state, id).eligible(measurement, hasMaterial)
+      const source = reviewSource(projected, visible, policy)
+      const trigger = this.#schedule(state, id).eligible(measurement, Boolean(source))
       if (native && state.schedule?.pressureBoundary !== boundary && !trigger.reasons.includes('native_pressure')) {
         trigger.reasons.unshift('native_pressure')
       }
-      if (!trigger.reasons.length || !hasMaterial) return null
+      if (!trigger.reasons.length || !source) return null
       return { trigger, packet: { ...triggerPacket(measurement, trigger), measurement_source: 'gateway_estimate',
         pressure_source: native ? 'codex_compaction_request' : 'gateway_threshold' },
-      input: visible.body.input, intent, model: body.model, unified: policy.reviewMode === 'unified',
-      workspaceRoot: policy.workspaceRoot }
+      ...source, intent, model: body.model }
     }
     if (state.active) this.#resume(id, state, ask)
     const candidate = pick()
@@ -355,13 +377,15 @@ export class CuratorRuntime {
     let proposed = []
     const ready = state.ready
     if (ready && !state.active) {
-      if (ready.intent === intent) {
+      // Snapshot edits survive a new user turn only when their complete
+      // original records still match. Legacy reviews still require the same goal.
+      if (ready.snapshot || ready.intent === intent) {
         proposed = matchingUnits(projected, ready.units).map(({ indexed }) => indexed)
       }
       if (!proposed.length) {
         state.ready = null
         this.store.event(id, 'skipped', {
-          job: ready.job, reason: ready.intent !== intent ? 'goal_changed'
+          job: ready.job, reason: !ready.snapshot && ready.intent !== intent ? 'goal_changed'
             : ready.units.length ? 'source_changed' : 'keep_all',
         })
         this.store.save(id, state)
@@ -416,18 +440,16 @@ export class CuratorRuntime {
         state.foregroundEstimateScale = (state.foregroundEstimateScale ?? 1) * 0.75 + ratio * 0.25
       }
       state.schedule = schedule.snapshot()
-      const view = workingView(context.body.input, { completeToolExchanges: true })
-      const eligible = schedule.eligible(counted, [...view.values()].some(unit => !unit.protected))
+      const source = reviewSource(projected, context, this.store.policy(id))
+      const eligible = schedule.eligible(counted, Boolean(source))
       if (pressure || native) schedule.settlePressure(boundary)
-      if (!pressure && !native && eligible.reasons.length && [...view.values()].some(unit => !unit.protected)) {
+      if (!pressure && !native && eligible.reasons.length && source) {
         next = { trigger: eligible, packet: { ...triggerPacket(counted, eligible),
           measurement_source: actual === null ? 'gateway_estimate' : 'response_input_usage',
-          pressure_source: 'gateway_threshold' }, input: context.body.input, intent: context.intent,
-          model: context.body.model, unified: this.store.policy(id).reviewMode === 'unified',
-          workspaceRoot: this.store.policy(id).workspaceRoot }
-        if (state.active || this.#running.has(id)) {
+          pressure_source: 'gateway_threshold' }, ...source, intent: context.intent, model: context.body.model }
+        if (state.active || state.ready || this.#running.has(id)) {
           const pending = state.pending
-          state.pending = { ...next, queuedAt: pending?.intent === next.intent ? pending.queuedAt : Date.now() }
+          state.pending = { intent: next.intent, queuedAt: pending?.intent === next.intent ? pending.queuedAt : Date.now() }
           this.store.event(id, 'queued', { reasons: next.trigger.reasons })
           next = null
         }

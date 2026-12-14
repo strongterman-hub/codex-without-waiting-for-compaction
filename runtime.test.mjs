@@ -29,7 +29,7 @@ function fixture(t) {
     for (const suffix of ['', '-wal', '-shm']) rmSync(join(directory, 'curator.sqlite' + suffix), { force: true })
     rmdirSync(directory)
   })
-  store.setPolicy(session, { capacityTriggerPercent: 20, windowTokens: 1024, pressurePercent: 98 })
+  store.setPolicy(session, { reviewMode: 'two-stage', capacityTriggerPercent: 20, windowTokens: 1024, pressurePercent: 98 })
   return { store, runtime: new CuratorRuntime(store) }
 }
 

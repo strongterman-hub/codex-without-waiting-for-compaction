@@ -202,8 +202,10 @@ async function reviewStep(model, headers, signal, instructions, input, stage, to
 
 const evidenceTool = {
   type: 'function', name: 'context_history',
-  description: 'Read bound exchange records by view ref or search the earlier theme and experience index.',
-  parameters: { type: 'object', properties: { ref: { type: 'string' }, query: { type: 'string' } }, additionalProperties: false },
+  description: 'Look up a source, step, exchange or experience by ref, or search indexed experiences. Use next_offset as offset for the next page of a source.',
+  parameters: { type: 'object', properties: { ref: { type: 'string' }, query: { type: 'string' },
+    offset: { type: 'integer', minimum: 0 },
+    source_offset: { type: 'integer', minimum: 0, description: 'Use next_source_offset for more records.' } }, additionalProperties: false },
 }
 
 const fileTools = [
@@ -237,11 +239,12 @@ async function askModel(model, headers, signal, instructions, packet, stage, { l
       let evidence = 'No evidence available.'
       try {
         if (call.name === 'context_history') {
-          const { ref, query } = JSON.parse(call.arguments)
+          const { ref, query, offset, source_offset } = JSON.parse(call.arguments)
           if (typeof ref === 'string' || typeof query === 'string') {
             evidence = JSON.stringify(lookup({
               ref: typeof ref === 'string' ? ref.slice(0, 140) : undefined,
               query: typeof query === 'string' ? query.slice(0, 160) : undefined,
+              offset, source_offset,
             }))
             if (evidence.length > 12_000) evidence = 'The evidence is too large. Request a narrower source reference.'
           }
@@ -428,6 +431,7 @@ const server = createServer(async (request, response) => {
     response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
       ready: true, pilotOnly, curator: true, namedSessions: true, bufferedModelCatalog: true, markerFreeOffload: true,
       largeRequestBodyPipe: true, measuredOccupancy: true, maxModelRequestBytes, transientConnectRetry: true,
+      snapshotReview: true,
     }))
     return
   }

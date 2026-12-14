@@ -68,11 +68,11 @@ internal static class Launcher
         string folder = AppDomain.CurrentDomain.BaseDirectory;
         string script = Path.Combine(folder, "gateway.mjs");
         if (!File.Exists(script))
-            throw new FileNotFoundException("找不到 gateway.mjs。请从原来的 Codex_T_Local 文件夹运行启动程序。");
+            throw new FileNotFoundException("找不到 gateway.mjs。请完整解压安装包，在网关所在文件夹运行启动程序。");
 
         string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         string node = FindExecutable("node.exe", Path.Combine(programFiles, "nodejs", "node.exe"));
-        if (node == null) throw new FileNotFoundException("找不到 Node.js。此启动程序需要本机的 Node.js 22 或更高版本。");
+        if (node == null) throw new FileNotFoundException("找不到 Node.js。此启动程序需要本机的 Node.js 22.13 或更高版本。");
 
         var info = new ProcessStartInfo(node, "\"" + script + "\" " + GatewayPort);
         info.WorkingDirectory = folder;

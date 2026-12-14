@@ -75,6 +75,8 @@ async function readStatus(session, limit) {
 
 function showPolicy(policy) {
   for (const key of fields) if (document.activeElement !== $(key)) $(key).value = policy[key]
+  $('workspaceRoot').disabled = !selected || policy.reviewMode === 'snapshot'
+  $('workspaceRoot').placeholder = policy.reviewMode === 'snapshot' ? '独立快照仅查阅会话历史' : '选择会话后可设置项目目录'
   for (const [key, spec] of Object.entries(preset)) {
     const index = spec.values.indexOf(policy[key])
     if (index !== -1 && document.activeElement !== $(spec.slider)) $(spec.slider).value = index
@@ -167,7 +169,6 @@ function chart({ samples, capacity, windowSize }) {
 
 function render(data) {
   showPolicy(data.policy)
-  $('workspaceRoot').disabled = !selected
   const samples = data.samples.slice(-range).map(sample => sample.actualTokens > 0 && sample.window > 0
     ? { ...sample, occupancy: sample.actualTokens / sample.window } : sample)
   plot = { samples, capacity: data.policy.capacityTriggerPercent, windowSize: range }
@@ -180,10 +181,11 @@ function render(data) {
   $('exposure').textContent = '累计暴露 ' + (data.schedule?.exposure ?? 0).toFixed(2)
   $('current-job').textContent = data.job ? '后台审查 · ' + ({
     analysis: '目标与经历', offload: '卸载判断', unified: '合并审查', queued: '等待处理',
+    snapshot: '独立快照', snapshot_repair: '修正审查结果', group_repair: '核对步骤分组',
   }[data.job.stage] ?? data.job.stage) + (data.job.waiting ? ' · 有待审请求' : '') : ''
   $('usage').textContent = 'T 用量 ' + number.format(data.usage.input) + ' 输入 · ' + number.format(data.usage.output) + ' 输出'
   $('cost').textContent = '累计估算 ' + (data.estimatedCost === null ? '未设单价' : '¥' + data.estimatedCost.toFixed(4))
-  $('archived').textContent = '已归档 ' + data.archived + ' 段'
+  $('archived').textContent = '已归档 ' + data.archived + ' 项'
   const signature = JSON.stringify([selected, data.activity])
   if (signature === activitySignature) return
   activitySignature = signature

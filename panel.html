@@ -36,7 +36,7 @@
         <div class="advanced-fields">
           <label>估算窗口（tokens）<input id="windowTokens" type="number" min="1024" max="10000000"></label>
           <label>压力等待线（%）<input id="pressurePercent" type="number" min="1" max="99"></label>
-          <label>审查模式<select id="reviewMode"><option value="two-stage">两阶段</option><option value="unified">合并审查</option></select></label>
+          <label>审查模式<select id="reviewMode"><option value="snapshot">独立快照（按步骤）</option><option value="two-stage">两阶段（按对话）</option><option value="unified">合并审查（按对话）</option></select></label>
           <label>审查推理强度<select id="reviewEffort"><option value="low">低</option><option value="medium">中</option><option value="high">高</option><option value="xhigh">很高</option></select></label>
           <label>普通输入（元 / 百万 tokens）<input id="inputRate" type="number" min="0" step="0.01"></label>
           <label>缓存输入（元 / 百万 tokens）<input id="cachedInputRate" type="number" min="0" step="0.01"></label>
