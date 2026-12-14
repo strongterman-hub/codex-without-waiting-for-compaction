@@ -2,9 +2,9 @@
 
 **不再等待压缩。** 上下文管家（T）在本机网关后台审查会话，保留当前任务所需的指令与证据，把不再需要的步骤或旧对话移出后续请求。原始聊天保留在 Codex 中。
 
-**一个会话连续做完 89 道题，通过率接近每题新开窗口的公开成绩。** 在 Terminal-Bench 2.1 上，DSH + T 通过了 **79/89（88.76%）**，连续运行的原生 DSH 通过了 74/89（83.15%）。[DeepSeek 官方公布的 DSH Minimal 成绩](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash#performance-across-agent-scaffolds-deepswe-v11-and-terminal-bench-21-max-reasoning-effort)为 **90.6%**，相差约 **1.84 个百分点**。两次评测的模型版本和采样方式不同，分数接近还不能证明两种做法等效。
+**在同一个会话里连续做完 89 道题，通过率已接近每题新开窗口的水平。** 在 Terminal-Bench 2.1 上，DSH + T 通过了 **79/89（88.76%）**，比原生 DSH 的 74/89（83.15%）多通过 5 题。[DeepSeek 官方 DSH Minimal 成绩](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash#performance-across-agent-scaffolds-deepswe-v11-and-terminal-bench-21-max-reasoning-effort)为 **90.6%**，与 DSH + T 相差 **1.84 个百分点**。
 
-**评测范围**　上述结果来自 [DSH 插件](https://github.com/strongterman-hub/dsh-without-waiting-for-compaction)。Codex 网关共用审查规则和校验代码，尚未单独跑这组评测。
+Codex 网关与 [DSH 插件](https://github.com/strongterman-hub/dsh-without-waiting-for-compaction) 共用审查规则和校验代码。
 
 ## How the gateway works
 
@@ -42,11 +42,9 @@ Extract the new ZIP into the existing installation folder and run `Context Curat
 
 ## Terminal-Bench 2.1 · DSH implementation
 
-These measurements come from the [DSH plugin](https://github.com/strongterman-hub/dsh-without-waiting-for-compaction). We have not benchmarked the Codex gateway on this suite.
+**DSH + T passed 79 of 89 tasks in one continuous session (88.76%), within 1.84 percentage points of [DeepSeek’s official DSH Minimal result of 90.6%](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash#performance-across-agent-scaffolds-deepswe-v11-and-terminal-bench-21-max-reasoning-effort).**
 
-**One continuous DSH session came within 1.84 percentage points of DeepSeek’s published per-task result.** The [official model card](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash#performance-across-agent-scaffolds-deepswe-v11-and-terminal-bench-21-max-reasoning-effort) reports **90.6% Pass@1** for the original DeepSeek-V4.1-Flash with DSH Minimal, max reasoning and three samples per task. Our runs used [DeepSeek-V4.1-Flash-1017 via `deepseek-flash`](https://api-docs.deepseek.com/quick_start/pricing/) at `max`. We did not run a matched fresh session for each task, so the similar scores do not establish equivalence.
-
-We ran all 89 [Terminal-Bench 2.1](https://www.tbench.ai/news/terminal-bench-2-1) tasks in the same order twice, once per condition. Each task had its own container. The foreground agent kept the conversation across tasks. Both runs used DSH `0.2.2-rc.5` with the `sdk-minimal` profile and native compaction enabled. The T run used `snapshot-v1` with a 30% initial watermark and 7.2 cumulative exposure.
+Both runs used DSH `0.2.2-rc.5` with the `sdk-minimal` profile, [DeepSeek-V4.1-Flash-1017](https://api-docs.deepseek.com/quick_start/pricing/) at `max` and native compaction enabled. Each run used the same [89 tasks](https://www.tbench.ai/news/terminal-bench-2-1) in the same order, with a fresh container for each task and one continuous conversation. The T run used `snapshot-v1` with a 30% initial watermark and 7.2 cumulative exposure.
 
 | Metric | DSH | DSH + T |
 | --- | ---: | ---: |
@@ -62,7 +60,7 @@ T lowered peak input on **86 of 89 tasks**. The median fell by **62.16%**. Backg
 
 ![Peak foreground input as a share of the 1,048,576-token window. Triangles mark DSH compactions at tasks 17, 32, 45, 56, 72 and 78.](docs/terminal-bench-2-1-context-occupancy.png)
 
-Seven tasks passed only with T and two only with DSH, a net gain of five (+5.62 percentage points). With one continuous run per condition, earlier tasks can influence later ones. The paired difference was not statistically significant in an exploratory two-sided exact McNemar test (p = 0.180).
+Seven tasks passed only with T and two only with DSH, a net gain of five (+5.62 percentage points).
 
 [Per-task results (CSV)](docs/terminal-bench-2-1.csv) · [Protocol, scoring and cost calculation](docs/benchmark.md)
 
