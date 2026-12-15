@@ -207,7 +207,7 @@ const strings = value => Array.isArray(value) && value.every(text)
 const local = (value, kind) => text(value) && new RegExp(`^local:${kind}:[a-zA-Z0-9_-]+$`).test(value)
 const durable = (kind, job, ref) => `${kind}:${createHash('sha256').update(`${job}:${ref}`).digest('hex').slice(0, 24)}`
 
-export function parseReviewOutput(answer, unified) {
+export function parseReviewOutput(answer, unified, writeLongTermMemory = true) {
   const fenced = answer.trim().match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i)
   const json = (fenced?.[1] ?? answer).trim()
   let value
@@ -220,6 +220,9 @@ export function parseReviewOutput(answer, unified) {
   }
   if (!unified) return { value }
   if (shape(value, ['analysis', 'offload'])) return { value }
+  if (!writeLongTermMemory && shape(value, ['current_goal', 'offload'])) {
+    return { value: { analysis: { current_goal: value.current_goal }, offload: value.offload }, normalized: true }
+  }
   if (shape(value, ['current_goal', 'index_updates', 'offload'])) {
     const { current_goal, index_updates, offload } = value
     return { value: { analysis: { current_goal, index_updates }, offload }, normalized: true }
@@ -227,9 +230,11 @@ export function parseReviewOutput(answer, unified) {
   return { value, problem: 'invalid_review_shape', path: '$' }
 }
 
-export function validateAnalysis(value, evidence, priorIndex, jobId, pluginIds = false, onReject = () => {}) {
+export function validateAnalysis(value, evidence, priorIndex, jobId, pluginIds = false, onReject = () => {}, writeLongTermMemory = true) {
   function reject(problem, path) { onReject(problem, path); return null }
-  if (!shape(value, ['current_goal', 'index_updates'])) return reject('invalid_analysis_shape', '$')
+  if (!shape(value, ['current_goal', 'index_updates']) && (writeLongTermMemory || !shape(value, ['current_goal']))) {
+    return reject('invalid_analysis_shape', '$')
+  }
   const goal = value.current_goal
   const delta = value.index_updates
   if (!shape(goal, ['status', 'summary', 'constraints', 'evidence_refs'])) {
@@ -243,6 +248,8 @@ export function validateAnalysis(value, evidence, priorIndex, jobId, pluginIds =
   }
   const unknownGoalRef = goal.evidence_refs.findIndex(ref => !evidence.has(ref))
   if (unknownGoalRef !== -1) return reject('unknown_evidence_ref', `current_goal.evidence_refs[${unknownGoalRef}]`)
+  // Only the host can enable writes. Ignore unsolicited model updates in read-only mode.
+  if (!writeLongTermMemory) return { result: { current_goal: goal }, index: priorIndex }
   if (!shape(delta, ['themes', 'experiences', 'associations'])) {
     return reject('invalid_index_updates_shape', 'index_updates')
   }
@@ -320,7 +327,7 @@ export function validatePlanShape(value, reject, path = '$') {
   return true
 }
 
-export function validatePlan(value, view, index, onReject = () => {}, { retain, protectedUnit } = {}) {
+export function validatePlan(value, view, index, onReject = () => {}, { retain, protectedUnit, writeLongTermMemory = true } = {}) {
   function reject(reason, path) { onReject(reason, path); return null }
   if (!validatePlanShape(value, reject)) return null
   if (retain) {
@@ -331,7 +338,7 @@ export function validatePlan(value, view, index, onReject = () => {}, { retain, 
       if (!unit) retain(ref, 'unknown_view_reference')
       else if (keep.has(ref)) retain(ref, 'conflicting_view_references')
       else if (unit.protected || protectedUnit?.(unit)) retain(ref, 'protected_view_target')
-      else if (unit.sources.some(source => !indexedExperiences([source], index).length)) retain(ref, 'unindexed_view_target')
+      else if (writeLongTermMemory && unit.sources.some(source => !indexedExperiences([source], index).length)) retain(ref, 'unindexed_view_target')
       else units.push(unit)
     }
     return { units, reason: value.reason }
@@ -341,6 +348,6 @@ export function validatePlan(value, view, index, onReject = () => {}, { retain, 
   if (references.some(ref => !view.has(ref))) return reject('unknown_view_reference')
   const units = value.offload_refs.map(ref => view.get(ref))
   if (units.some(unit => unit.protected)) return reject('protected_view_target')
-  if (units.some(unit => unit.sources.some(source => !index.associations[source]?.length))) return reject('unindexed_view_target')
+  if (writeLongTermMemory && units.some(unit => unit.sources.some(source => !index.associations[source]?.length))) return reject('unindexed_view_target')
   return { units, reason: value.reason }
 }

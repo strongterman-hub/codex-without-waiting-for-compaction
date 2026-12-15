@@ -192,3 +192,74 @@ test('history lookup pages through every source of a long indexed exchange', t =
   assert.deepEqual(last.originals.map(row => row.source), ['source:4','source:5'])
   assert.equal(last.next_source_offset, undefined)
 })
+
+test('memory policy defaults on, inherits per field and rejects non-booleans', t => {
+  const { store } = setup(t)
+  assert.equal(store.policy(session).writeLongTermMemory, true)
+  store.setPolicy('', { writeLongTermMemory: false })
+  assert.equal(store.policy(session).writeLongTermMemory, false)
+  assert.equal(store.policy(session).windowTokens, 8000)
+  assert.throws(() => store.setPolicy(session, { writeLongTermMemory: 'false' }), RangeError)
+  store.setPolicy(session, { writeLongTermMemory: true })
+  assert.equal(store.policy(session).writeLongTermMemory, true)
+  assert.equal(store.policy('').writeLongTermMemory, false)
+})
+
+test('offload-only snapshot survives policy changes and restart, with searchable unindexed originals', async t => {
+  const { runtime, store } = setup(t)
+  const state = store.load(session)
+  state.index.experiences.old = { object: 'old memory', theme_ref: 'before' }
+  state.index.associations[view(input).get('view:1').sources[0]] = ['old']
+  store.save(session, state)
+  store.setPolicy(session, { writeLongTermMemory: false })
+  const requests = []
+  const run = (_model, rules, packet, stage) => {
+    requests.push({ rules, packet, stage })
+    store.setPolicy(session, { writeLongTermMemory: true })
+    const reply = decision(packet)
+    delete reply.index_updates
+    return { text: JSON.stringify(reply), usage }
+  }
+  runtime.accepted(await runtime.prepare('responses', request(input), { session }, run), usage)
+  const saved = await settle(store)
+  assert.deepEqual(saved.index, state.index)
+  assert.equal(saved.ready.units.length, 1)
+  assert.equal(requests.length, 1)
+  assert.doesNotMatch(requests[0].rules, /index|theme|experience/i)
+  assert.ok(!('labels' in requests[0].packet || 'assignments' in requests[0].packet))
+  assert.deepEqual(store.lookup(session, { query: 'B: old' }), [])
+  const reopened = new CuratorRuntime(store)
+  const next = [...input, msg('assistant', 'Done'), msg('user', 'Next')]
+  const context = await reopened.prepare('responses', request(next), { session }, answer)
+  assert.deepEqual(context.removed, [2, 3, 4, 5, 6])
+  reopened.accepted(context, { input_tokens: 10 })
+  const [found] = store.lookup(session, { query: 'b: OLD' })
+  assert.match(found.original, /B: old/)
+  assert.match(store.lookup(session, { query: '-tail' })[0].original, /-tail/)
+  assert.equal(store.lookup(session, { ref: found.source })[0].original, found.original)
+  assert.deepEqual(store.lookup(session, { query: 'PRIVATE' }), [])
+  assert.deepEqual(store.lookup(session, { query: 'B: old' }, false), [])
+  assert.deepEqual(store.lookup(session.replace(/^1/, '2'), { query: 'B: old' }), [])
+  assert.equal(store.lookup(session, { query: 'old memory' })[0].ref, 'old')
+  assert.deepEqual(store.load(session).index, state.index)
+})
+
+test('snapshot repair cannot re-enable memory writes or remove a changed step', async t => {
+  const { runtime, store } = setup(t)
+  store.setPolicy(session, { writeLongTermMemory: false })
+  const stages = []
+  const run = (_model, rules, packet, stage) => {
+    stages.push([stage, rules])
+    if (stage === 'snapshot') return { text: '{}', usage }
+    return { text: JSON.stringify(decision(packet)), usage }
+  }
+  runtime.accepted(await runtime.prepare('responses', request(input), { session }, run), usage)
+  const saved = await settle(store)
+  assert.deepEqual(stages.map(([stage]) => stage), ['snapshot', 'snapshot_repair'])
+  assert.doesNotMatch(stages[1][1], /index_updates/)
+  assert.deepEqual(saved.index, emptyIndex())
+  assert.equal(saved.ready.units.length, 1)
+  const changed = input.with(5, output('b', 'replacement'))
+  const context = await new CuratorRuntime(store).prepare('responses', request(changed), { session }, answer)
+  assert.deepEqual(context.removed, [])
+})

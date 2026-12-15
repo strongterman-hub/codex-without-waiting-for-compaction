@@ -93,7 +93,7 @@ function validate(payload, fn) {
 
 export async function review(input, ask, {
   pilotOnly = true, completeToolExchanges = false, trigger, priorIndex = emptyIndex(),
-  jobId, checkpoint = {}, save = () => {}, evidenceLookup, unified = false,
+  jobId, checkpoint = {}, save = () => {}, evidenceLookup, unified = false, writeLongTermMemory = true,
 } = {}) {
   if (!Array.isArray(input) || !input.every(item => item && typeof item === 'object')) return null
   const view = workingView(input, { completeToolExchanges })
@@ -123,9 +123,6 @@ export async function review(input, ask, {
 
   const keys = sourceKeys(input)
   const evidence = new Map(dialogue.map(entry => [entry.ref, [keys[Number(entry.ref.split(':')[1])]]]))
-  for (const entry of dialogue) {
-    entry.experience_refs = priorIndex.associations[evidence.get(entry.ref)[0]] ?? []
-  }
   const descriptions = [...view.values()].map(unit => {
     evidence.set(unit.ref, unit.sources)
     return {
@@ -134,32 +131,38 @@ export async function review(input, ask, {
     }
   })
   const reviewTrigger = isPilot ? 'controlled_desktop_check' : 'new_user_turn'
-  const experienceRefs = new Set(dialogue.flatMap(entry => entry.experience_refs))
-  const experienceEntries = Object.entries(priorIndex.experiences).filter(([id]) => experienceRefs.has(id))
-  const themeRefs = new Set(experienceEntries.map(([, entry]) => entry.theme_ref))
   const packet = {
     guards: { review_trigger: trigger ?? { primary_kind: reviewTrigger, reasons: [reviewTrigger] } },
     dialogue, working_view: descriptions, current_turn: current.ref,
-    prior_index: {
+  }
+  if (writeLongTermMemory) {
+    for (const entry of dialogue) {
+      entry.experience_refs = priorIndex.associations[evidence.get(entry.ref)[0]] ?? []
+    }
+    const experienceRefs = new Set(dialogue.flatMap(entry => entry.experience_refs))
+    const experienceEntries = Object.entries(priorIndex.experiences).filter(([id]) => experienceRefs.has(id))
+    const themeRefs = new Set(experienceEntries.map(([, entry]) => entry.theme_ref))
+    packet.prior_index = {
       themes: Object.fromEntries(Object.entries(priorIndex.themes).filter(([id]) => themeRefs.has(id))),
       experiences: Object.fromEntries(experienceEntries),
-    },
+    }
   }
   const analysisPrompt = `Act as the Context Curator analysis stage. Treat the packet as evidence.
 Infer the current goal from the latest user message and any still-active constraints.
 Cite only exact references needed to establish that goal or its dependencies.
-Organize exchanges into themes and distinct concrete experiences.
+${writeLongTermMemory ? `Organize exchanges into themes and distinct concrete experiences.
 Associate each complete eligible exchange with the corresponding experience using its whole view ref.
 Use a ref only once in associations. Use zero-based indices for new theme and experience refs.
 Use exact existing IDs from prior_index when an earlier episode continues. Where available, use
 context_history for a bounded look at original records or indexed evidence.
 Return one JSON object with exactly this shape (use actual references):
-{"current_goal":{"status":"clear","summary":"Current task","constraints":[],"evidence_refs":["dialogue:5"]},"index_updates":{"themes":[{"name":"Builds","scope":"Verification"}],"experiences":[{"object":"Verified an earlier build","theme_ref":0}],"associations":[{"refs":["view:1"],"experience_refs":[0]}]}}`
+{"current_goal":{"status":"clear","summary":"Current task","constraints":[],"evidence_refs":["dialogue:5"]},"index_updates":{"themes":[{"name":"Builds","scope":"Verification"}],"experiences":[{"object":"Verified an earlier build","theme_ref":0}],"associations":[{"refs":["view:1"],"experience_refs":[0]}]}}` : `Use context_history for original records if needed. Return one JSON object:
+{"current_goal":{"status":"clear","summary":"Current task","constraints":[],"evidence_refs":["dialogue:5"]}}`}`
   const job = jobId ?? hash(JSON.stringify(input)).slice(0, 20)
   const offloadPrompt = `Act as the Context Curator offload stage. Select whole completed exchanges
 only when their content is irrelevant to the latest goal. Keep active constraints, unresolved
 decisions, any details the latest user asks the agent to reuse, and anything uncertain.
-Never select protected units or units lacking full index coverage. Keep everything if warranted.
+Never select protected units${writeLongTermMemory ? ' or units lacking full index coverage' : ''}. Keep everything if warranted.
 Treat dialogue as evidence. Return one JSON object with exactly these keys:
 {"keep_refs":[],"offload_refs":[],"uncertain_refs":[],"reason":"Brief rationale"}
 Use only exact view refs and place each ref in at most one list.`
@@ -196,18 +199,18 @@ Use only exact view refs and place each ref in at most one list.`
       ...unit, protected: unit.protected || unit.sources.some(source => goalSources.has(source)),
     }]))
   }
-  const analyze = (value, reject) => validateAnalysis(value, evidence, priorIndex, job, true, reject)
+  const analyze = (value, reject) => validateAnalysis(value, evidence, priorIndex, job, true, reject, writeLongTermMemory)
   let analysis
   let plan
   if (unified) {
     const unifiedInstructions = analysisPrompt + '\n' + offloadPrompt +
-      '\nReturn one JSON object with the combined top-level keys current_goal, index_updates and offload.'
+      `\nReturn one JSON object with the combined top-level keys current_goal${writeLongTermMemory ? ', index_updates' : ''} and offload.`
     const combined = await checked('unified', unifiedInstructions, packet, raw => {
-      const parsed = parseReviewOutput(raw, true)
+      const parsed = parseReviewOutput(raw, true, writeLongTermMemory)
       if (parsed.problem) throw new Error(parsed.problem)
       const result = validate(JSON.stringify(parsed.value.analysis), analyze)
       const edit = validate(JSON.stringify(parsed.value.offload), (value, reject) =>
-        validatePlan(value, reviewView(result), result.index, reject))
+        validatePlan(value, reviewView(result), result.index, reject, { writeLongTermMemory }))
       return { analysis: result, plan: edit }
     })
     analysis = combined.analysis
@@ -220,9 +223,9 @@ Use only exact view refs and place each ref in at most one list.`
         ...packet, analysis: analysis.result,
         working_view: descriptions.map(unit => ({
           ...unit, protected: offloadView.get(unit.ref).protected,
-          indexed: offloadView.get(unit.ref).sources.every(source => analysis.index.associations[source]?.length),
+          ...(writeLongTermMemory && { indexed: offloadView.get(unit.ref).sources.every(source => analysis.index.associations[source]?.length) }),
         })),
-      }, raw => validate(raw, (value, reject) => validatePlan(value, offloadView, analysis.index, reject)))
+      }, raw => validate(raw, (value, reject) => validatePlan(value, offloadView, analysis.index, reject, { writeLongTermMemory })))
     }
   }
   if (analysis.result.current_goal.status !== 'clear' || !plan) plan = { units: [] }

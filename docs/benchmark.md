@@ -6,7 +6,7 @@ We completed the baseline on December 12, 2026 and the snapshot run on December 
 
 We compared a continuous DSH session with a second continuous session using Context Curator. Both used the same order, task packages, instructions, task images, execution policy, dependency delivery method and per-task time budgets. DSH ran the `sdk-minimal` profile. The foreground model was [DeepSeek-V4.1-Flash-1017](https://api-docs.deepseek.com/quick_start/pricing/) (`deepseek-flash`) at maximum reasoning effort and the configured window held 1,048,576 tokens. Both sessions retained access to `context_history` and native compaction.
 
-Each task ran in a separate container while the foreground conversation continued. T opened an independent review session for each snapshot. Of 48 completed reviews, 47 produced edits used by the foreground model. Of those, 26 first took effect on the triggering task and 21 on the next task. The reviewer left the context unchanged once.
+Each task ran in a separate container while the foreground conversation continued. T opened an independent review session for each snapshot with long-term memory writes enabled. Of 48 completed reviews, 47 produced edits used by the foreground model. Of those, 26 first took effect on the triggering task and 21 on the next task. The reviewer left the context unchanged once.
 
 The baseline ran alongside another condition for 71 tasks and alone for 18. The snapshot run proceeded alone for all 89.
 

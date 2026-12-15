@@ -1,6 +1,6 @@
 import { isTextMessage, pairedCalls, pairedOutputs } from './curator.mjs'
 import { parseReviewOutput } from './vendor/dsh-context-curator/review.mjs'
-import { snapshotProtocol, snapshotRules, validateSnapshot } from './vendor/dsh-context-curator/snapshot-protocol.mjs'
+import { snapshotProtocol, snapshotInstructions, validateSnapshot } from './vendor/dsh-context-curator/snapshot-protocol.mjs'
 
 // Reasoning travels with its reply but is never sent to the reviewer or indexed.
 // Be conservative when Responses does not expose an unambiguous tool boundary.
@@ -98,7 +98,7 @@ export function snapshotMatches(view, targets) {
 
 // Durable state contains bounded previews and content identities. The
 // originals are stored separately in the session's SQLite evidence table.
-export function captureSnapshot(view, removed, trigger, index) {
+export function captureSnapshot(view, removed, trigger, index, writeLongTermMemory = true) {
   const hidden = new Set(removed)
   const records = [], exchanges = [], evidence = [], units = []
   const labels = {}, assignments = {}, steps = {}, protectedRefs = []
@@ -121,6 +121,7 @@ export function captureSnapshot(view, removed, trigger, index) {
       const ref = alias(e)
       records.push([ref, e.item.role ?? (pairedOutputs.has(e.item.type) ? 'tool' : 'assistant'), preview(e.item, current)])
       evidence.push([ref, [e.key]])
+      if (!writeLongTermMemory) continue
       const ids = index.associations[e.key]
       if (!ids?.length) continue
       assignments[ref] = ids
@@ -134,15 +135,16 @@ export function captureSnapshot(view, removed, trigger, index) {
       ...(whole && { whole_exchange: add(whole) }) })
   }
   return { units, evidence, packet: { guards: { review_trigger: trigger }, records, exchanges, steps,
-    protected: protectedRefs, labels, assignments, pending_user_messages: [] } }
+    protected: protectedRefs, ...(writeLongTermMemory && { labels, assignments }), pending_user_messages: [] } }
 }
 
-export async function reviewSnapshot(snapshot, ask, { priorIndex, jobId, checkpoint, evidenceLookup, save }) {
+export async function reviewSnapshot(snapshot, ask, { priorIndex, jobId, checkpoint, evidenceLookup, save, writeLongTermMemory = true }) {
   if (checkpoint.repairing) throw new Error('interrupted_repair')
   const { units, evidence, packet } = snapshot
   const view = new Map(units), refs = new Map(evidence)
-  const protocol = snapshotProtocol(packet)
-  const job = { id: jobId, evidence, exchanges: packet.exchanges, records: [] }
+  const protocol = snapshotProtocol(packet, writeLongTermMemory)
+  const snapshotRules = snapshotInstructions(writeLongTermMemory)
+  const job = { id: jobId, writeLongTermMemory, evidence, exchanges: packet.exchanges, records: [] }
   const lookup = ({ ref, query, offset, source_offset }) => {
     const keys = refs.get(protocol.fromStep.get(ref) ?? ref)
     if (keys) return keys.slice(0, 12).flatMap(key => evidenceLookup({ ref: key, offset }))
@@ -153,7 +155,7 @@ export async function reviewSnapshot(snapshot, ask, { priorIndex, jobId, checkpo
     throw new Error(why + ' at ' + field)
   })
   const parse = raw => {
-    const parsed = parseReviewOutput(raw, true)
+    const parsed = parseReviewOutput(raw, true, writeLongTermMemory)
     if (parsed.problem) throw new Error(parsed.problem)
     return { raw: parsed.value, checked: validate(protocol.decode(parsed.value)) }
   }

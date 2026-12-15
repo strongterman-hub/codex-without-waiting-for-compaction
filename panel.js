@@ -73,7 +73,13 @@ async function readStatus(session, limit) {
   return data
 }
 
+const memory = $('writeLongTermMemory')
+let savingMemory = false
 function showPolicy(policy) {
+  if (!savingMemory) {
+    memory.checked = policy.writeLongTermMemory !== false
+    memory.disabled = typeof policy.writeLongTermMemory !== 'boolean'
+  }
   for (const key of fields) if (document.activeElement !== $(key)) $(key).value = policy[key]
   $('workspaceRoot').disabled = !selected || policy.reviewMode === 'snapshot'
   $('workspaceRoot').placeholder = policy.reviewMode === 'snapshot' ? '独立快照仅查阅会话历史' : '选择会话后可设置项目目录'
@@ -100,8 +106,21 @@ async function save(key, value) {
     }
   } catch (error) {
     if (editing === revision) $('save-status').textContent = error.message
+    if (key === memory.id && session === selected) memory.checked = !value
   }
 }
+
+memory.addEventListener('change', async () => {
+  const session = selected
+  savingMemory = true
+  memory.disabled = true
+  try { await save(memory.id, memory.checked) }
+  finally {
+    savingMemory = false
+    memory.disabled = session !== selected
+    refresh()
+  }
+})
 
 for (const key of fields) $(key).addEventListener('change', event => {
   const field = event.target
@@ -180,7 +199,7 @@ function render(data) {
   for (const button of $('range').children) button.setAttribute('aria-pressed', String(Number(button.dataset.limit) === range))
   $('exposure').textContent = '累计暴露 ' + (data.schedule?.exposure ?? 0).toFixed(2)
   $('current-job').textContent = data.job ? '后台审查 · ' + ({
-    analysis: '目标与经历', offload: '卸载判断', unified: '合并审查', queued: '等待处理',
+    analysis: '分析当前目标', offload: '卸载判断', unified: '合并审查', queued: '等待处理',
     snapshot: '独立快照', snapshot_repair: '修正审查结果', group_repair: '核对步骤分组',
   }[data.job.stage] ?? data.job.stage) + (data.job.waiting ? ' · 有待审请求' : '') : ''
   $('usage').textContent = 'T 用量 ' + number.format(data.usage.input) + ' 输入 · ' + number.format(data.usage.output) + ' 输出'
@@ -253,6 +272,7 @@ async function refresh() {
 
 $('session').addEventListener('change', event => {
   selected = event.target.value
+  memory.disabled = true
   const url = new URL(location.href)
   if (selected) url.searchParams.set('session', selected)
   else url.searchParams.delete('session')

@@ -8,7 +8,7 @@ const sessionField = { type: 'string', description: 'The exact Codex session ID 
 const tools = [
   {
     name: 'context_history',
-    description: 'Retrieve original evidence from this Codex conversation by a Context Curator experience or source reference, or search indexed experiences.',
+    description: 'Retrieve original evidence from this Codex conversation by a Context Curator experience or source reference, or search indexed experiences and archived originals.',
     inputSchema: { type: 'object', required: ['session'], additionalProperties: false,
       properties: { session: sessionField, ref: { type: 'string' }, query: { type: 'string' },
         offset: { type: 'integer', minimum: 0, description: 'Use next_offset for the next page of a source.' },
@@ -30,7 +30,7 @@ const widget = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta na
 <h2>Context Curator</h2><p id="state">正在读取审查状态</p><a id="panel" target="_blank" rel="noopener">打开设置与趋势图</a>
 <script type="module">
 const state=document.getElementById('state'), panel=document.getElementById('panel');
-parent.postMessage({jsonrpc:'2.0',id:1,method:'ui/initialize',params:{appInfo:{name:'Context Curator',version:'0.2.0'},appCapabilities:{},protocolVersion:'2026-01-26'}},'*');
+parent.postMessage({jsonrpc:'2.0',id:1,method:'ui/initialize',params:{appInfo:{name:'Context Curator',version:'0.2.1'},appCapabilities:{},protocolVersion:'2026-01-26'}},'*');
 addEventListener('message',({data})=>{
   if(data?.id===1 && data.result){parent.postMessage({jsonrpc:'2.0',method:'ui/notifications/initialized'},'*')}
   if(data?.method!=='ui/notifications/tool-result')return;
@@ -49,7 +49,7 @@ async function dispatch(method, params) {
   switch (method) {
     case 'initialize':
       return { protocolVersion: params.protocolVersion ?? '2025-06-18',
-        capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'context-curator', version: '0.2.0' } }
+        capabilities: { tools: {}, resources: {} }, serverInfo: { name: 'context-curator', version: '0.2.1' } }
     case 'ping': return {}
     case 'tools/list': return { tools }
     case 'resources/list':

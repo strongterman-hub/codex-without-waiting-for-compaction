@@ -6,6 +6,14 @@
 
 Codex 网关与 [DSH 插件](https://github.com/strongterman-hub/dsh-without-waiting-for-compaction) 共用审查规则和校验代码。
 
+## 按需写入长期记忆
+
+在网关面板的 **触发设置 → 写入长期记忆** 中切换。选「默认设置」可以统一配置，选具体会话可以单独调整。默认开启，改动从下一次审查生效。
+
+关闭后，T 仍会判断当前目标、保留关键证据并卸载无关步骤。审查请求会省去已有记忆标签，模型也无需生成主题、经历和原文关联。需要回看时，可以用 `context_history` 搜索原文和已有记忆。
+
+用 `o200k_base` 对 54 份历史审查回复做离线估算，去掉记忆字段后，结构化回复平均减少约 **604 个 token**，占原回复 JSON 的 **52.2%**。独立快照的审查指令另减少 **247 个输入 token**。
+
 ## How the gateway works
 
 The Windows gateway reviews snapshots in the background. It checks source identities again before filtering a full Codex request. New messages stay in the request even when a review spans two user turns. Offloading adds no summaries, reminders or retrieval references.
@@ -13,6 +21,7 @@ The Windows gateway reviews snapshots in the background. It checks source identi
 - A review can select an old exchange or a complete step with all its tool results. The current instruction, cited goal evidence, newest complete step and final group stay visible.
 - The gateway keeps host instructions and skips unsupported or incomplete tool groups. It forwards requests that rely on a server-side conversation or a previous response ID without editing them.
 - The panel shows per-chat occupancy, review events and estimated usage. Review triggers default to 30% occupancy or 7.2 windows of cumulative exposure. At the pressure threshold the gateway can wait for a review. Codex retains its native compaction path.
+- **写入长期记忆** (Write long-term memory) is on by default. Set it globally or per chat. Turning it off skips new themes, experiences and source links from the next review in all three modes. Search the panel or use `context_history` to find archived originals and existing entries.
 
 ## Run on Windows
 
@@ -34,7 +43,7 @@ The Windows gateway reviews snapshots in the background. It checks source identi
 
 The gateway listens on `127.0.0.1` and sends authenticated Codex requests to OpenAI. Eligible exchange text and per-chat settings are stored locally in `%LOCALAPPDATA%\CodexContextCurator\curator.sqlite`. Keep the gateway running while using the T provider. The included launcher is unsigned and can be built from source with `powershell -File .\build-launcher.ps1`.
 
-### Upgrading from 0.1
+### Upgrading to 0.2.1
 
 Extract the new ZIP into the existing installation folder and run `Context Curator.exe` to restart the gateway. Keeping the same folder preserves the registered MCP path. Restart Codex to load the updated MCP server.
 
@@ -44,7 +53,7 @@ Extract the new ZIP into the existing installation folder and run `Context Curat
 
 **DSH + T passed 79 of 89 tasks in one continuous session (88.76%), within 1.84 percentage points of [DeepSeek’s official DSH Minimal result of 90.6%](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash#performance-across-agent-scaffolds-deepswe-v11-and-terminal-bench-21-max-reasoning-effort).**
 
-Both runs used DSH `0.2.2-rc.5` with the `sdk-minimal` profile, [DeepSeek-V4.1-Flash-1017](https://api-docs.deepseek.com/quick_start/pricing/) at `max` and native compaction enabled. Each run used the same [89 tasks](https://www.tbench.ai/news/terminal-bench-2-1) in the same order, with a fresh container for each task and one continuous conversation. The T run used `snapshot-v1` with a 30% initial watermark and 7.2 cumulative exposure.
+Both runs used DSH `0.2.2-rc.5` with the `sdk-minimal` profile, [DeepSeek-V4.1-Flash-1017](https://api-docs.deepseek.com/quick_start/pricing/) at `max` and native compaction enabled. Each run used the same [89 tasks](https://www.tbench.ai/news/terminal-bench-2-1) in the same order, with a fresh container for each task and one continuous conversation. The T run used `snapshot-v1` with long-term memory writes enabled, a 30% initial watermark and 7.2 cumulative exposure.
 
 | Metric | DSH | DSH + T |
 | --- | ---: | ---: |
@@ -68,4 +77,4 @@ Seven tasks passed only with T and two only with DSH, a net gain of five (+5.62 
 
 Run `node --test` for offline checks. With a registered provider and running gateway, `node .\verify-desktop.mjs $codex --full --native` runs a separate synthetic verification using live model requests.
 
-The shared review rules, schedule and validators come from [DSH Context Curator](https://github.com/strongterman-hub/dsh-without-waiting-for-compaction/tree/v0.2.0) under its [MIT license](vendor/dsh-context-curator/LICENSE).
+The shared review rules, schedule and validators come from [DSH Context Curator](https://github.com/strongterman-hub/dsh-without-waiting-for-compaction/tree/v0.2.1) under its [MIT license](vendor/dsh-context-curator/LICENSE).

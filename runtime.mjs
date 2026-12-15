@@ -11,7 +11,7 @@ import { captureSnapshot, hasSnapshotMaterial, reviewSnapshot, snapshotMatches }
 export const defaults = {
   exposureThreshold: 7.2, capacityTriggerPercent: 30, pressurePercent: 80,
   windowTokens: 475_000, reviewMode: 'snapshot', reviewEffort: 'high',
-  workspaceRoot: '',
+  workspaceRoot: '', writeLongTermMemory: true,
   inputRate: 0, cachedInputRate: 0, outputRate: 0,
 }
 const sessionPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -122,6 +122,7 @@ export class CuratorStore {
       || !Number.isInteger(next.windowTokens) || next.windowTokens < 1024 || next.windowTokens > 10_000_000
       || !['snapshot', 'two-stage', 'unified'].includes(next.reviewMode)
       || !['low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(next.reviewEffort)
+      || typeof next.writeLongTermMemory !== 'boolean'
       || typeof next.workspaceRoot !== 'string' || next.workspaceRoot.length > 500
       || (Object.hasOwn(patch, 'workspaceRoot') && (!id || !sessionPattern.test(id)))
       || ['inputRate', 'cachedInputRate', 'outputRate'].some(key => !Number.isFinite(next[key]) || next[key] < 0)) {
@@ -160,7 +161,7 @@ export class CuratorStore {
     }
   }
 
-  lookup(id, { ref, query, limit = 6, offset = 0, source_offset = 0 } = {}) {
+  lookup(id, { ref, query, limit = 6, offset = 0, source_offset = 0 } = {}, searchArchive = true) {
     if (!sessionPattern.test(id ?? '')) return []
     const start = Number.isSafeInteger(offset) && offset > 0 ? offset : 0
     const sources = this.db.prepare('SELECT text FROM sources WHERE session=? AND id=?')
@@ -170,19 +171,34 @@ export class CuratorStore {
         ...(row.text.length > start + 4200 && { next_offset: start + 4200 }) }
     }
     if (ref?.startsWith('source:')) return [item(ref)].filter(Boolean)
-    const index = this.load(id).index
+    const { index, archive } = this.load(id)
     const needle = (query ?? '').trim().toLowerCase()
     const matching = Object.entries(index.experiences).filter(([key, entry]) =>
       ref ? key === ref : [entry.object, index.themes[entry.theme_ref]?.name, entry.goal,
         entry.circumstances, entry.constraints, entry.actions, entry.outcomes].join(' ').toLowerCase().includes(needle))
-    const cap = Math.max(1, Math.min(Number(limit) || 6, 12))
+    const cap = Math.max(1, Math.min(Math.trunc(Number(limit)) || 6, 12))
     const first = Number.isSafeInteger(source_offset) && source_offset > 0 ? source_offset : 0
-    return matching.slice(0, cap).map(([key, entry]) => {
+    const results = matching.slice(0, cap).map(([key, entry]) => {
       const links = Object.entries(index.associations).filter(([, refs]) => refs.includes(key))
       return { ...entry, ref: key, theme: index.themes[entry.theme_ref]?.name ?? null,
         originals: links.slice(first, first + 4).map(([source]) => item(source)).filter(Boolean),
         ...(links.length > first + 4 && { next_source_offset: first + 4 }) }
     })
+    // Search archived originals that have no experience entry. Keep background lookups
+    // scoped to their frozen packet and existing index, even as new requests arrive.
+    if (!searchArchive || ref || !needle || results.length >= cap) return results
+    const keys = new Set(archive.flatMap(unit => unit.sources).filter(key => !index.associations[key]?.length))
+    if (keys.size) {
+      const rows = this.db.prepare(`SELECT id, text FROM sources WHERE session=?
+        AND id IN (SELECT value FROM json_each(?)) AND instr(lower(text), ?) > 0
+        ORDER BY rowid DESC LIMIT ?`).all(id, normalized([...keys]), needle, cap - results.length)
+      for (const row of rows) {
+        const offset = Math.max(0, row.text.toLowerCase().indexOf(needle) - 400)
+        results.push({ source: row.id, original: row.text.slice(offset, offset + 4200), offset,
+          ...(row.text.length > offset + 4200 && { next_offset: offset + 4200 }) })
+      }
+    }
+    return results
   }
 }
 
@@ -258,9 +274,10 @@ export class CuratorRuntime {
     schedule.admit(candidate.trigger)
     state.schedule = schedule.snapshot()
     const { projected, removed, ...job } = candidate
-    if (projected) job.snapshot = captureSnapshot(projected, removed, job.packet, state.index)
-    state.active = { ...job, id: randomUUID(), checkpoint: {}, stage: 'queued',
-      index: structuredClone(state.index) }
+    const writeLongTermMemory = this.store.policy(id).writeLongTermMemory !== false
+    if (projected) job.snapshot = captureSnapshot(projected, removed, job.packet, state.index, writeLongTermMemory)
+    state.active = { ...job, id: randomUUID(), checkpoint: {}, stage: 'queued', writeLongTermMemory,
+      ...(writeLongTermMemory && { index: structuredClone(state.index) }) }
     state.pending = null
     this.store.atomic(() => {
       const view = projected ?? workingView(candidate.input, { completeToolExchanges: true })
@@ -276,6 +293,7 @@ export class CuratorRuntime {
   #resume(id, state, ask) {
     if (!state.active || this.#running.has(id)) return this.#running.get(id)
     const active = state.active
+    const writeLongTermMemory = active.writeLongTermMemory !== false
     const runAttempt = async () => {
       try {
         const run = active.snapshot ? reviewSnapshot : review
@@ -289,17 +307,17 @@ export class CuratorRuntime {
           this.store.event(id, 'stage_usage', { job: active.id, stage, usage: answer.usage, elapsedMs: answer.elapsedMs })
           return answer.text
         }, {
-          pilotOnly: false, completeToolExchanges: true, trigger: active.packet, priorIndex: active.index,
+          pilotOnly: false, completeToolExchanges: true, trigger: active.packet, priorIndex: active.index ?? state.index, writeLongTermMemory,
           jobId: active.id, checkpoint: active.checkpoint, unified: active.unified,
-          evidenceLookup: query => this.store.lookup(id, query),
+          evidenceLookup: query => this.store.lookup(id, query, false),
           save: (update, event, data) => this.store.atomic(() => {
             Object.assign(active.checkpoint, update)
-            if (update.analysis) state.index = update.analysis.index
+            if (writeLongTermMemory && update.analysis) state.index = update.analysis.index
             this.store.save(id, state)
             this.store.event(id, event, { job: active.id, ...data })
           }),
         })
-        if (result?.index) state.index = result.index
+        if (writeLongTermMemory && result?.index) state.index = result.index
         const units = active.snapshot ? result.units
           : (result?.units ?? []).map(unit => ({ ref: unit.ref, sources: unit.sources }))
         state.ready = { job: active.id, intent: active.intent, snapshot: Boolean(active.snapshot), units }

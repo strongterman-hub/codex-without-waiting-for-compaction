@@ -31,6 +31,10 @@
           <div class="stops" data-key="capacityTriggerPercent"><button data-value="20">20%</button><button data-value="30">30%</button><button data-value="50">50%</button></div>
         </div>
       </div>
+      <div class="memory">
+        <label><input type="checkbox" id="writeLongTermMemory" checked disabled aria-describedby="memory-help">写入长期记忆</label>
+        <div id="memory-help">关闭后，从下次审查起跳过长期记忆写入。上下文照常卸载，原文和已有记忆仍可查。</div>
+      </div>
       <details class="advanced">
         <summary>高级设置</summary>
         <div class="advanced-fields">
@@ -67,7 +71,7 @@
     </section>
     <section class="sheet history">
       <h2>历史召回</h2>
-      <form id="search"><input id="query" type="search" placeholder="搜索主题、经历或输入引用" aria-label="搜索历史"><button type="submit">查找</button></form>
+      <form id="search"><input id="query" type="search" placeholder="搜索主题、经历、原文或输入引用" aria-label="搜索历史"><button type="submit">查找</button></form>
       <div id="matches" aria-live="polite"></div>
     </section>
   </main>

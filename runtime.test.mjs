@@ -253,3 +253,27 @@ test('model catalog respects upstream cache controls', async () => {
   await catalog.get('', headers)
   assert.equal(requests, 2)
 })
+
+for (const reviewMode of ['two-stage', 'unified']) {
+  test(reviewMode + ' can offload without generating or updating long-term memory', async t => {
+    const { runtime, store } = fixture(t)
+    store.setPolicy(session, { reviewMode, writeLongTermMemory: false })
+    const requests = []
+    const off = async (...args) => {
+      requests.push(args.slice(1, 4))
+      const result = await ask(...args)
+      const parsed = JSON.parse(result.text)
+      delete parsed.index_updates
+      return { ...result, text: JSON.stringify(parsed) }
+    }
+    runtime.accepted(await runtime.prepare('responses', payload(original), identity, off), usage)
+    const ready = await until(() => store.load(session).ready)
+    assert.equal(ready.units.length, 1)
+    assert.equal(requests.length, reviewMode === 'two-stage' ? 2 : 1)
+    assert.doesNotMatch(JSON.stringify(requests), /index_updates|prior_index|experience_refs|indexed|index coverage/)
+    assert.deepEqual(store.load(session).index.experiences, {})
+    const next = await new CuratorRuntime(store).prepare('responses', payload(original), identity, off)
+    assert.deepEqual(next.removed, [0, 1, 2, 3])
+    assert.deepEqual(next.body.input, [goal])
+  })
+}
